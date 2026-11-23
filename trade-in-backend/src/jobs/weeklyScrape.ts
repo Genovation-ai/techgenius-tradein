@@ -8,6 +8,7 @@
 import { syncGorecellCatalogPrices } from "../services/catalogPriceSync.js";
 import { runScraperPipeline } from "../pricing-engine/orchestrator.js";
 import type { ToScrape } from "../pricing-engine/types.js";
+import { getDb } from "../db/migrate.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -40,19 +41,119 @@ export function msUntilWeeklySlot(weekday = 0, hour = 3, minute = 0): number {
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
-let running = false;
 
-export async function runWeeklyPriceRefresh(): Promise<{
+/**
+ * What the last weekly refresh did, kept in settings so it survives a restart.
+ * The refresh takes longer than Railway lets one HTTP request stay open, so
+ * callers start it and then read this record instead of waiting on the request.
+ */
+export interface WeeklyRunRecord {
+  trigger: string;
+  startedAt: string;
+  finishedAt?: string;
+  ok?: boolean;
+  error?: string;
+  summary?: {
+    catalogDevicesOk: number;
+    catalogDevicesAttempted: number;
+    catalogRows: number;
+    competitorRows?: number;
+    competitorErrors?: string[];
+  };
+}
+
+const LAST_RUN_KEY = "weekly_refresh_last";
+/** Written when a run starts and removed when it ends: still there with nothing running = the run was cut short. */
+const OPEN_RUN_KEY = "weekly_refresh_open";
+let current: WeeklyRunRecord | null = null;
+
+function writeSetting(key: string, rec: WeeklyRunRecord | null): void {
+  let db: ReturnType<typeof getDb> | undefined;
+  try {
+    db = getDb();
+    if (rec === null) db.prepare(`DELETE FROM settings WHERE key = ?`).run(key);
+    else
+      db.prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+      ).run(key, JSON.stringify(rec));
+  } catch (e) {
+    console.warn("[weekly-scrape] could not record the run:", e instanceof Error ? e.message : e);
+  } finally {
+    db?.close();
+  }
+}
+
+function readSetting(key: string): WeeklyRunRecord | null {
+  let db: ReturnType<typeof getDb> | undefined;
+  try {
+    db = getDb();
+    const row = db.prepare(`SELECT value FROM settings WHERE key = ?`).get(key) as { value: string } | undefined;
+    return row ? (JSON.parse(row.value) as WeeklyRunRecord) : null;
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+export function readLastWeeklyRun(): WeeklyRunRecord | null {
+  return readSetting(LAST_RUN_KEY);
+}
+
+export function weeklyRefreshStatus(): {
+  running: boolean;
+  current: WeeklyRunRecord | null;
+  last: WeeklyRunRecord | null;
+  /** A run that started but never recorded an end (the server restarted mid-run). */
+  interrupted: WeeklyRunRecord | null;
+} {
+  return {
+    running: current !== null,
+    current,
+    last: readLastWeeklyRun(),
+    interrupted: current === null ? readSetting(OPEN_RUN_KEY) : null,
+  };
+}
+
+/**
+ * Start the weekly refresh and return at once. A second call while one is
+ * running is not an error: it reports the run already in progress. With
+ * `minHoursSinceLastOk`, a run is skipped when a successful one finished that
+ * recently (the in-process Sunday timer and the GitHub cron both fire on
+ * Sundays; one full pass over the competitors' sites a week is enough).
+ */
+export function startWeeklyPriceRefresh(
+  trigger: string,
+  opts: { minHoursSinceLastOk?: number } = {},
+): { started: boolean; reason?: string } & ReturnType<typeof weeklyRefreshStatus> {
+  if (current) {
+    return { started: false, reason: "already running", ...weeklyRefreshStatus() };
+  }
+  const last = readLastWeeklyRun();
+  const minH = opts.minHoursSinceLastOk ?? 0;
+  if (minH > 0 && last?.ok && last.finishedAt && Date.now() - Date.parse(last.finishedAt) < minH * 3600_000) {
+    return { started: false, reason: `a successful run finished at ${last.finishedAt}`, ...weeklyRefreshStatus() };
+  }
+  // runWeeklyPriceRefresh marks the run as current before its first await,
+  // so the status returned below already shows it running.
+  void runWeeklyPriceRefresh(trigger).catch((e) => console.error("[weekly-scrape] failed:", e));
+  return { started: true, ...weeklyRefreshStatus() };
+}
+
+export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
   catalog: Awaited<ReturnType<typeof syncGorecellCatalogPrices>>;
   competitors?: unknown;
   repairMarket?: unknown;
   sentrix?: unknown;
 }> {
-  if (running) {
+  if (current) {
     throw new Error("Weekly price refresh already running");
   }
-  running = true;
-  console.log("[weekly-scrape] starting full catalog GoRecell sync…");
+  current = { trigger, startedAt: new Date().toISOString() };
+  const run = current;
+  writeSetting(OPEN_RUN_KEY, run);
+  console.log(`[weekly-scrape] starting full catalog GoRecell sync (${trigger})…`);
   try {
     const catalog = await syncGorecellCatalogPrices({
       delayMs: 100,
@@ -103,9 +204,36 @@ export async function runWeeklyPriceRefresh(): Promise<{
     } catch (e) {
       console.warn("[weekly-scrape] repair part refresh failed:", e);
     }
+    const comp = competitors as { ok?: boolean; rowsPersisted?: number; errors?: string[] } | undefined;
+    const problems: string[] = [];
+    if (catalog.devicesAttempted === 0) {
+      problems.push("no GoRecell-mapped devices to refresh (run map-gorecell)");
+    } else if (catalog.devicesOk === 0) {
+      problems.push(`GoRecell catalogue sync priced 0 of ${catalog.devicesAttempted} devices`);
+    }
+    if (comp && comp.ok === false) {
+      problems.push(`competitor scrape saved no prices: ${(comp.errors || []).slice(0, 3).join("; ")}`);
+    }
+    writeSetting(LAST_RUN_KEY, {
+      ...run,
+      finishedAt: new Date().toISOString(),
+      ok: problems.length === 0,
+      error: problems.length ? problems.join(" | ") : undefined,
+      summary: {
+        catalogDevicesOk: catalog.devicesOk,
+        catalogDevicesAttempted: catalog.devicesAttempted,
+        catalogRows: catalog.scrapedRows,
+        competitorRows: comp?.rowsPersisted,
+        competitorErrors: comp?.errors?.slice(0, 10),
+      },
+    });
     return { catalog, competitors, repairMarket, sentrix };
+  } catch (e) {
+    writeSetting(LAST_RUN_KEY, { ...run, finishedAt: new Date().toISOString(), ok: false, error: e instanceof Error ? e.message : String(e) });
+    throw e;
   } finally {
-    running = false;
+    writeSetting(OPEN_RUN_KEY, null);
+    current = null;
   }
 }
 
@@ -114,9 +242,9 @@ function scheduleNext(): void {
   const hours = (ms / 3600_000).toFixed(1);
   console.log(`[weekly-scrape] next run in ${hours}h (Sunday 03:00 local)`);
   timer = setTimeout(() => {
-    void runWeeklyPriceRefresh()
-      .catch((e) => console.error("[weekly-scrape] failed:", e))
-      .finally(() => scheduleNext());
+    const r = startWeeklyPriceRefresh("schedule", { minHoursSinceLastOk: 20 });
+    if (!r.started) console.log(`[weekly-scrape] Sunday run skipped: ${r.reason}`);
+    scheduleNext();
   }, ms);
   // Prevent keeping process alive solely for the timer in some runtimes — we want it alive with the server.
   if (timer && typeof timer === "object" && "unref" in timer) {

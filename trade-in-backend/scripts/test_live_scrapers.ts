@@ -49,7 +49,8 @@ async function fetchUnivercellRepairParts(): Promise<Array<{ name: string; price
 migrate();
 
 async function main() {
-  const providers = ["univercell", "bell", "telus", "gorecell"];
+  // TELUS was dropped as a price source (628bd0b); keep this list to the live sources.
+  const providers = ["univercell", "bell", "gorecell"];
   const adapters = buildAdapters(providers);
   let failures = 0;
 

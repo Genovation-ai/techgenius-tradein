@@ -8,7 +8,7 @@ import type { ToScrape } from "../pricing-engine/types.js";
 import { STORE_TO_COMPETITOR, normalizeCondition } from "../pricing-engine/types.js";
 import { syncGorecellCatalogPrices } from "../services/catalogPriceSync.js";
 import { resolveGorecellProductMap } from "../services/gorecellProductMap.js";
-import { runWeeklyPriceRefresh } from "../jobs/weeklyScrape.js";
+import { runWeeklyPriceRefresh, startWeeklyPriceRefresh, weeklyRefreshStatus } from "../jobs/weeklyScrape.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -136,20 +136,51 @@ cronRouter.post("/daily", async (_req, res) => {
   } catch (e) {
     out.scrape = { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
+  // A green cron must mean prices were refreshed: report a failed step as
+  // ok:false (the workflow fails on it) instead of a cheerful 200 that hides it.
+  const map = out.map as { ok?: boolean; error?: string; errors?: string[] } | undefined;
+  const scrape = out.scrape as { ok?: boolean; error?: string; errors?: string[] } | undefined;
+  const mapFailed = map?.ok === false;
+  out.ok = !mapFailed && scrape?.ok !== false;
+  out.problems = [
+    ...(mapFailed ? [`map-gorecell: ${map?.error ?? map?.errors?.[0] ?? "failed"}`] : []),
+    ...(scrape?.error ? [`scrape: ${scrape.error}`] : []),
+    ...(scrape?.errors || []).slice(0, 10),
+  ];
   out.durationMs = Date.now() - started;
   res.json(out);
 });
 
-/** POST /api/cron/weekly — full weekly refresh (catalog + competitor targets) */
+/**
+ * POST /api/cron/weekly — full weekly refresh (catalog + competitor targets).
+ *
+ * The refresh runs 5–20 minutes, longer than Railway's edge keeps a request
+ * open, so it starts in the background and this answers 202 at once; poll
+ * GET /api/cron/weekly/status for the result. A call while a run is going
+ * reports that run instead of failing. Runs are skipped when a successful one
+ * finished in the last 20 hours (the in-process Sunday timer may already have
+ * done it); {"force": true} runs anyway. {"wait": true} keeps the old
+ * blocking behaviour for local use (npm run cron:weekly).
+ */
 cronRouter.post("/weekly", async (req, res) => {
-  req.setTimeout(1_800_000);
-  res.setTimeout(1_800_000);
-  try {
-    const result = await runWeeklyPriceRefresh();
-    res.json(result);
-  } catch (e) {
-    res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
+  if (req.body?.wait === true) {
+    req.setTimeout(1_800_000);
+    res.setTimeout(1_800_000);
+    try {
+      res.json(await runWeeklyPriceRefresh("cron-http-wait"));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      res.status(/already running/.test(msg) ? 409 : 500).json({ error: msg });
+    }
+    return;
   }
+  const result = startWeeklyPriceRefresh("cron-http", { minHoursSinceLastOk: req.body?.force === true ? 0 : 20 });
+  res.status(202).json(result);
+});
+
+/** GET /api/cron/weekly/status — is a weekly refresh running, and how did the last one end */
+cronRouter.get("/weekly/status", (_req, res) => {
+  res.json(weeklyRefreshStatus());
 });
 
 /** POST /api/cron/train — self-learning baseline training */

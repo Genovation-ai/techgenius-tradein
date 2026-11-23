@@ -19,7 +19,7 @@
     "sync:catalog-prices": "tsx scripts/sync_gorecell_catalog_prices.ts",
     "cron:scrape": "curl -sS -X POST http://127.0.0.1:${TG_API_PORT:-4100}/api/cron/scrape -H \"x-cron-secret: ${TG_CRON_SECRET:-tg-dev-key-2026}\" -H 'Content-Type: application/json' -d '{}'",
     "cron:sync-catalog": "curl -sS -X POST http://127.0.0.1:${TG_API_PORT:-4100}/api/cron/sync-catalog -H \"x-cron-secret: ${TG_CRON_SECRET:-tg-dev-key-2026}\" -H 'Content-Type: application/json' -d '{}'",
-    "cron:weekly": "curl -sS -X POST http://127.0.0.1:${TG_API_PORT:-4100}/api/cron/weekly -H \"x-cron-secret: ${TG_CRON_SECRET:-tg-dev-key-2026}\" -H 'Content-Type: application/json' -d '{}'",
+    "cron:weekly": "curl -sS -X POST http://127.0.0.1:${TG_API_PORT:-4100}/api/cron/weekly -H \"x-cron-secret: ${TG_CRON_SECRET:-tg-dev-key-2026}\" -H 'Content-Type: application/json' -d '{\"wait\":true,\"force\":true}'",
     "cron:train": "curl -sS -X POST http://127.0.0.1:${TG_API_PORT:-4100}/api/cron/train -H \"x-cron-secret: ${TG_CRON_SECRET:-tg-dev-key-2026}\"",
     "device:from-name": "tsx scripts/ensure_device_from_name.ts",
     "device:build-image": "python3 scripts/build_device_image.py",

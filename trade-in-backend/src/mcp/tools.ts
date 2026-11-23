@@ -333,7 +333,7 @@ export function createGadgetSwapMcp(cfg: McpApiConfig): McpServer {
         "Change what every customer is quoted: the source to follow and match/beat with a percent. Affects the live " +
         "site immediately.",
       inputSchema: {
-        source: z.enum(["manual", "univercell", "bell", "telus", "gorecell", "best"]).optional(),
+        source: z.enum(["manual", "univercell", "bell", "gorecell", "best"]).optional(),
         mode: z.enum(["match", "beat"]).optional(),
         beat_percent: z.number().min(0).max(25).optional(),
       },

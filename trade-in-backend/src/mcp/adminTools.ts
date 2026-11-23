@@ -149,7 +149,7 @@ export function registerAdminTools(server: McpServer, run: Run): void {
       title: "Copy competitor prices into the catalogue",
       description:
         "Copy one competitor's latest prices into the shop's price table and make it the live source. Changes live quotes.",
-      inputSchema: { competitor: z.enum(["gorecell", "univercell", "bell", "telus"]) },
+      inputSchema: { competitor: z.enum(["gorecell", "univercell", "bell"]) },
       annotations: MONEY,
     },
     async (a) => run("POST", "/api/pricing/apply-source", { body: a }),

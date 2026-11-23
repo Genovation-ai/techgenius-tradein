@@ -265,6 +265,26 @@ pricingRouter.get("/competitors/matrix", (req, res) => {
   res.json({ product_id: productId, variant, matrix, frontend: cfg, preview });
 });
 
+/**
+ * A competitor whose scraper is switched off (price_sources.enabled = 0, e.g.
+ * TELUS since 628bd0b) keeps its last prices forever. Following it would quote
+ * every customer from frozen numbers, so it cannot be made the live source.
+ */
+function disabledSourceError(source: string): string | null {
+  if (source === "manual" || source === "best") return null;
+  const db = getDb();
+  let row: { label: string | null; enabled: number | null } | undefined;
+  try {
+    row = db.prepare("SELECT label, enabled FROM price_sources WHERE id = ?").get(source) as typeof row;
+  } finally {
+    db.close();
+  }
+  if (row && row.enabled === 0) {
+    return `${row.label || source} is switched off as a price source - its prices are no longer refreshed`;
+  }
+  return null;
+}
+
 /** Choose which competitor price the Framer/frontend widget reflects */
 pricingRouter.get("/frontend-source", (_req, res) => {
   res.json(getFrontendPricingConfig());
@@ -283,6 +303,8 @@ pricingRouter.put("/frontend-source", (req, res) => {
   if (source && !allowed.includes(source)) {
     return res.status(400).json({ error: `source must be one of: ${allowed.join(", ")}` });
   }
+  const off = source ? disabledSourceError(String(source)) : null;
+  if (off) return res.status(400).json({ error: off });
   if (mode && mode !== "match" && mode !== "beat") {
     return res.status(400).json({ error: "mode must be match or beat" });
   }
@@ -310,6 +332,8 @@ pricingRouter.post("/apply-source", (req, res) => {
   if (!COMPETITOR_SOURCES.some((s) => s.id === competitor)) {
     return res.status(400).json({ error: "Unknown competitor" });
   }
+  const off = disabledSourceError(competitor);
+  if (off) return res.status(400).json({ error: off });
   const result = applyCompetitorSourceToPrices(competitor);
   // Also set as the live frontend source
   setFrontendPricingConfig({ source: competitor as FrontendPriceSource });

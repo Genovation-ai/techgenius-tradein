@@ -46,7 +46,7 @@ on:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Decide which endpoint this run is for
         id: pick
@@ -76,61 +76,69 @@ jobs:
           CRON_SECRET: ${{ secrets.TG_CRON_SECRET }}
           ENDPOINT: ${{ steps.pick.outputs.endpoint }}
         run: |
-          # The service answers these in JSON; a non-2xx status fails the
-          # step. The daily and map-gorecell endpoints were added after the
-          # older Railway deploys in use today, so a 404 there is treated
-          # as "fall back to the pre-existing route". The fallback map:
-          #   daily        → scrape   (competitor scrape pipeline, fast)
-          #   map-gorecell → scrape   (no older equivalent; a scrape is
-          #                            still better than a red workflow)
-          # The moment Railway redeploys with commit 48782bf or later, the
-          # 404 goes away and the primary endpoint takes over.
+          # daily / map-gorecell answer in well under a minute: one POST, and
+          # the JSON must say ok (a 200 with ok:false means prices did not
+          # refresh). weekly runs 5-20 minutes, longer than Railway's edge
+          # keeps a request open (it cut every Sunday run at ~5 min and the
+          # curl retries then hit "already running"), so it is started with
+          # one POST that answers 202 and then polled on /weekly/status.
+          # A 404 on daily / map-gorecell means an older deploy: fall back to
+          # /api/cron/scrape.
           set -euo pipefail
+          base="${API_URL%/}/api/cron"
+          hdr=(-H "x-cron-secret: ${CRON_SECRET}" -H "content-type: application/json")
 
-          fallback_for() {
-            case "$1" in
-              daily|map-gorecell) echo "scrape" ;;
-              *) echo "" ;;
-            esac
+          post() {   # $1 endpoint -> prints the HTTP code, body in response.json
+            echo "POST $base/$1" >&2
+            curl --silent --show-error --max-time 600 --retry 2 --retry-delay 30 \
+                 --write-out "%{http_code}" --output response.json \
+                 -X POST "$base/$1" "${hdr[@]}" --data '{}'
           }
+          show() { echo "--- response ---" >&2; cat response.json >&2 || true; echo >&2; }
 
-          try_endpoint() {
-            local endpoint="$1"
-            local url="${API_URL%/}/api/cron/${endpoint}"
-            # Log to stderr so command substitution captures only the code.
-            echo "POST $url" >&2
-            # curl without --fail-with-body: we want the body AND the status
-            # so the step can decide whether to fall back.
-            local code
-            code=$(
-              curl --silent --show-error \
-                   --max-time 1700 \
-                   --retry 2 --retry-delay 30 \
-                   --write-out "%{http_code}" \
-                   --output response.json \
-                   -X POST "$url" \
-                   -H "x-cron-secret: ${CRON_SECRET}" \
-                   -H "content-type: application/json" \
-                   --data '{}'
-            )
-            {
-              echo "HTTP $code"
-              echo "--- response ---"
-              cat response.json || true
-              echo
-            } >&2
-            printf '%s' "$code"
-          }
-
-          code=$(try_endpoint "$ENDPOINT")
-          if [ "$code" = "404" ]; then
-            fb=$(fallback_for "$ENDPOINT")
-            if [ -n "$fb" ]; then
-              echo "::warning::$ENDPOINT returned 404 — the deployed Railway is on an older commit. Falling back to /api/cron/$fb."
-              code=$(try_endpoint "$fb")
+          if [ "$ENDPOINT" = "weekly" ]; then
+            code=$(post weekly); show
+            if [ "$code" = "200" ] && jq -e '.catalog' response.json >/dev/null 2>&1; then
+              echo "::warning::older Railway build answered synchronously; redeploy to get /weekly/status"; exit 0
             fi
+            case "$code" in 2*) ;; *) echo "::error::start weekly: HTTP $code"; exit 1 ;; esac
+            # The run this job is waiting for: the one it started or joined.
+            # Empty when the server skipped because a recent run already succeeded.
+            run_id=$(jq -r '.current.startedAt // empty' response.json)
+            # Poll until nothing is running (45 min max). A bad poll (edge
+            # 502 page, timeout, non-JSON) is ignored, not taken as "done".
+            for i in $(seq 1 90); do
+              if [ "$(jq -r '.running' response.json)" != "true" ]; then break; fi
+              sleep 30
+              if curl --silent --show-error --fail --max-time 60 --output poll.json \
+                      "$base/weekly/status" "${hdr[@]}" && jq -e 'has("running")' poll.json >/dev/null 2>&1; then
+                mv poll.json response.json
+              else
+                echo "status poll failed, retrying" >&2
+              fi
+              echo "[$((i * 30))s] running=$(jq -r '.running' response.json)"
+            done
+            show
+            if [ "$(jq -r '.running' response.json)" = "true" ]; then
+              echo "::error::weekly refresh still running after 45 minutes"; exit 1
+            fi
+            if [ -n "$run_id" ] && [ "$(jq -r '.last.startedAt // empty' response.json)" != "$run_id" ]; then
+              echo "::error::the run started at $run_id never recorded a result (server restarted mid-run?)"; exit 1
+            fi
+            if [ "$(jq -r '.last.ok' response.json)" != "true" ]; then
+              echo "::error::weekly refresh failed: $(jq -r '.last.error // "no result recorded"' response.json)"; exit 1
+            fi
+            echo "weekly refresh ok: $(jq -c '.last.summary' response.json)"
+            exit 0
           fi
-          case "$code" in
-            2*) exit 0 ;;
-            *)  echo "::error::final HTTP $code"; exit 1 ;;
-          esac
+
+          code=$(post "$ENDPOINT"); show
+          if [ "$code" = "404" ] && { [ "$ENDPOINT" = "daily" ] || [ "$ENDPOINT" = "map-gorecell" ]; }; then
+            echo "::warning::$ENDPOINT returned 404 - the deployed Railway is on an older commit. Falling back to /api/cron/scrape."
+            code=$(post scrape); show
+          fi
+          case "$code" in 2*) ;; *) echo "::error::final HTTP $code"; exit 1 ;; esac
+          jq -r '(.problems // .errors // [])[]' response.json 2>/dev/null | while read -r p; do echo "::warning::$p"; done
+          if [ "$(jq -r '.ok' response.json)" = "false" ]; then
+            echo "::error::$ENDPOINT answered ok:false - prices were not refreshed"; exit 1
+          fi
