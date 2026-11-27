@@ -1,3 +1,4 @@
+import { modifiersMatch } from "../pricing-engine/deviceMatch.js";
 import { getDb } from "../db/migrate.js";
 import { isPlausiblePrice } from "./repairMarketSentrix.js";
 
@@ -83,7 +84,14 @@ export function pickWiki<T extends { title?: string; display_title?: string; url
   if (!results.length) return null;
   const want = slugify(ourName.replace(BRAND, ""));
   const keyOf = (r: T) => slugify((r.display_title || r.title || "").replace(BRAND, ""));
-  return results.find((r) => keyOf(r) === want) ?? results.find((r) => keyOf(r).startsWith(want + "-")) ?? null;
+  // A longer title may add "5G" or a year, never a tier: "Galaxy S21" is not the S21 Ultra's wiki.
+  const sameTier = (r: T) => modifiersMatch(ourName, r.display_title || r.title || "");
+  return (
+    results.find((r) => keyOf(r) === want) ??
+    // ...nor a bare version number: "Galaxy Note 10" is not "Galaxy Note 10.1" (a tablet).
+    results.find((r) => keyOf(r).startsWith(want + "-") && sameTier(r) && !/^\d+(?:-|$)/.test(keyOf(r).slice(want.length + 1))) ??
+    null
+  );
 }
 
 async function getJson<T>(url: string): Promise<T | null> {
@@ -154,7 +162,8 @@ export async function readProduct(slug: string): Promise<IfixitPrice | null> {
   const url = `https://www.ifixit.com/en-ca/products/${slug}`;
   const body = await getText(url);
   if (!body) return null;
-  for (const m of body.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)) {
+  // iFixit now tags these scripts (data-sentry-component=…), so allow attributes after the type.
+  for (const m of body.matchAll(/<script type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g)) {
     try {
       const d = JSON.parse(m[1]) as {
         "@type"?: string;

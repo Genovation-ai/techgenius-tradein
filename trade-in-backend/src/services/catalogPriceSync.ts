@@ -4,10 +4,8 @@
  * storages with real storage tiers, and write exact prices per storage × grade.
  */
 import { getDb } from "../db/migrate.js";
-import {
-  computeQueryFlowPrice,
-  parseQueryData,
-} from "../pricing-engine/adapters/gorecellStepFlowAdapter.js";
+import { parseQueryData } from "../pricing-engine/adapters/gorecellStepFlowAdapter.js";
+import { computeQueryFlowPriceMulti, configKey, enumerateConfigs, specHeading } from "./gorecellConfigs.js";
 import { persistScrapedRows } from "../pricing-engine/orchestrator.js";
 import {
   COMPETITOR_TO_STORE,
@@ -15,7 +13,7 @@ import {
   type ScrapedPrice,
   type StoreCondition,
 } from "../pricing-engine/types.js";
-import { normalizeStorageLabel } from "../pricing-engine/deviceMatch.js";
+import { isCompoundVariant } from "../pricing-engine/deviceMatch.js";
 import {
   applyCompetitorSourceToPrices,
   getFrontendPricingConfig,
@@ -43,6 +41,92 @@ interface StepProduct {
   _name?: string;
   _url?: string;
   name?: string;
+  _categories_names?: string;
+  _barands_names?: string;
+}
+
+/** GoRecell's shop categories -> ours. */
+const CATEGORY_FROM_GORECELL: Record<string, string> = {
+  smartphone: "smartphone",
+  tablet: "tablet",
+  smartwatch: "smartwatch",
+  "gaming console": "gaming-console",
+  macbook: "laptop",
+  laptops: "laptop",
+  "microsoft surface": "laptop",
+  vr: "vr",
+  mac: "computer",
+  imac: "computer",
+  monitors: "monitor",
+};
+
+function slugify(s: string): string {
+  return s.toLowerCase().replace(/\+/g, " plus ").replace(/&/g, " and ").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+/**
+ * Add the GoRecell products we do not list yet (new models: iPhone 18 Pro, Pixel 11, Fold8 …).
+ * A product is new only when no device - enabled OR retired - has its slug or name and none is
+ * mapped to its GoRecell id, so models staff retired as duplicates stay retired. Prices come
+ * from the sync that follows; nothing is seeded or guessed here.
+ */
+export async function importMissingGorecellProducts(
+  products: StepProduct[],
+  opts: { max?: number } = {},
+): Promise<{ created: string[]; errors: string[] }> {
+  const created: string[] = [];
+  const errors: string[] = [];
+  const db = getDb();
+  const mapped = new Set(
+    (db.prepare(`SELECT value FROM settings WHERE key LIKE 'gorecell_product_map:%'`).all() as Array<{ value: string }>).map(
+      (r) => String(r.value),
+    ),
+  );
+  const ids = new Set((db.prepare(`SELECT id FROM devices`).all() as Array<{ id: string }>).map((r) => r.id));
+  const names = new Set(
+    (db.prepare(`SELECT name FROM devices`).all() as Array<{ name: string }>).map((r) => r.name.trim().toLowerCase()),
+  );
+  db.close();
+  const max = opts.max ?? 40;
+  for (const p of products) {
+    if (created.length >= max) break;
+    const gid = p._id != null ? String(p._id) : "";
+    const slug = String(p._url || "").match(/\/product\/([^/]+)/)?.[1]?.toLowerCase() ?? "";
+    const name = String(p._name || "").trim().replace(/^IPhone/, "iPhone");
+    const cat = CATEGORY_FROM_GORECELL[String(p._categories_names || "").trim().toLowerCase()];
+    if (!gid || !slug || !name || !cat) continue;
+    if (mapped.has(gid) || ids.has(slug) || names.has(name.toLowerCase())) continue;
+    const brandName = String(p._barands_names || "").split(",")[0].trim() || name.split(/\s+/)[0];
+    try {
+      const w = getDb();
+      w.transaction(() => {
+        const found = w
+          .prepare(`SELECT id FROM brands WHERE category_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`)
+          .get(cat, brandName) as { id: string } | undefined;
+        const brandId = found?.id ?? `${slugify(brandName)}-${cat}`.slice(0, 48);
+        if (!found) {
+          w.prepare(
+            `INSERT INTO brands (id, name, category_id, enabled) VALUES (?, ?, ?, 1) ON CONFLICT(id) DO NOTHING`,
+          ).run(brandId, brandName, cat);
+        }
+        w.prepare(
+          `INSERT INTO devices (id, category_id, brand_id, name, storages, image_url, enabled) VALUES (?, ?, ?, ?, '[]', NULL, 1)`,
+        ).run(slug, cat, brandId, name);
+        w.prepare(
+          `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+        ).run(`gorecell_product_map:${slug}`, gid);
+      })();
+      w.close();
+      created.push(slug);
+      ids.add(slug);
+      names.add(name.toLowerCase());
+      mapped.add(gid);
+    } catch (e) {
+      errors.push(`import ${slug}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { created, errors };
 }
 
 interface QueryRule {
@@ -71,6 +155,8 @@ export interface CatalogSyncOptions {
   setFrontend?: boolean;
   /** Optional device id filter (substring match). */
   deviceFilter?: string;
+  /** Add GoRecell products we do not list yet before syncing (default true for a full run). */
+  importMissing?: boolean;
   onProgress?: (info: { done: number; total: number; deviceId: string; ok: boolean }) => void;
 }
 
@@ -79,9 +165,13 @@ export interface CatalogSyncResult {
   devicesAttempted: number;
   devicesOk: number;
   devicesFailed: number;
+  /** GoRecell links moved off retired duplicates onto their live twin this run. */
+  linksMoved?: Array<{ from: string; to: string }>;
   storagesUpdated: number;
   priceRowsUpserted: number;
   scrapedRows: number;
+  /** GoRecell products added to the catalog this run. */
+  devicesImported?: string[];
   errors: string[];
   durationMs: number;
   frontend?: ReturnType<typeof getFrontendPricingConfig>;
@@ -139,17 +229,6 @@ async function loadStepFlowIndex(): Promise<{
   return { byId, byUrlSlug };
 }
 
-function findStorageQuestion(data: QueryData): QueryQuestion | null {
-  for (const q of Object.values(data)) {
-    if (/storage|capacity|gb|size/i.test(q.title)) return q;
-  }
-  for (const q of Object.values(data)) {
-    const titles = Object.values(q.rules || {}).map((r) => r.title);
-    if (titles.some((t) => /\d+\s*gb|\d+\s*tb|\d+\s*mm/i.test(t))) return q;
-  }
-  return null;
-}
-
 function findConditionQuestion(data: QueryData): QueryQuestion | null {
   for (const q of Object.values(data)) {
     if (/condition/i.test(q.title)) return q;
@@ -202,26 +281,64 @@ function brandFromDevice(brandId: string | null, name: string): string {
   return name.split(/\s+/)[0] || "Unknown";
 }
 
-function isLikelyRamNotStorage(label: string, allLabels: string[], categoryId?: string): boolean {
-  // Macs / desktops often price by RAM in GoRecell query_data — keep those
-  if (categoryId === "laptop" || categoryId === "computer" || categoryId === "monitor") {
-    return false;
-  }
-  const m = label.match(/^(\d+)GB$/i);
-  if (!m) return false;
-  const n = Number(m[1]);
-  if (n > 16) return false;
-  return allLabels.some((t) => {
-    const g = t.match(/^(\d+)GB$/i);
-    const tb = /\d+\s*TB/i.test(t);
-    return tb || (g && Number(g[1]) >= 32);
-  });
-}
-
 /**
  * Sync exact per-storage GoRecell prices into scraped_prices + prices,
  * and correct device.storages from live query_data (drops RAM false-positives).
  */
+/** "iPhone SE (3rd gen)", "iPhone SE 3rd Gen" -> "iphonese3": one product, written two ways. */
+export function modelNameKey(name: string): string {
+  return String(name || "")
+    .toLowerCase()
+    .replace(/\b(apple|google|samsung)\b/g, " ")
+    .replace(/(\d+)(st|nd|rd|th)\b/g, "$1")
+    .replace(/\b(gen|generation)\b/g, " ")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+/**
+ * The catalog dedupe retires duplicate rows (enabled = 0) but used to leave their GoRecell link
+ * behind, so the live twin ("iPad (10th gen)") was never priced while the sync kept failing on
+ * the retired "iPad 10th Gen". Move such a link to the one live device of the same category and
+ * model name that has no link of its own. Ambiguous or twinless links are left for the report.
+ */
+export function repointRetiredMaps(): Array<{ from: string; to: string }> {
+  const db = getDb();
+  const moved: Array<{ from: string; to: string }> = [];
+  try {
+    const stale = db
+      .prepare(
+        `SELECT s.key, d.id, d.name, d.category_id FROM settings s JOIN devices d ON d.id = substr(s.key, 22)
+         WHERE s.key LIKE 'gorecell_product_map:%' AND d.enabled = 0`,
+      )
+      .all() as Array<{ key: string; id: string; name: string; category_id: string }>;
+    if (!stale.length) return moved;
+    const live = db
+      .prepare(
+        `SELECT id, name, category_id FROM devices d WHERE enabled = 1
+         AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'gorecell_product_map:' || d.id)`,
+      )
+      .all() as Array<{ id: string; name: string; category_id: string }>;
+    const move = db.transaction((from: string, to: string) => {
+      for (const prefix of ["gorecell_product_map:", "gorecell_product_url:"]) {
+        db.prepare(`UPDATE OR IGNORE settings SET key = ? WHERE key = ?`).run(prefix + to, prefix + from);
+        db.prepare(`DELETE FROM settings WHERE key = ?`).run(prefix + from);
+      }
+    });
+    const taken = new Set<string>();
+    for (const r of stale) {
+      const k = modelNameKey(r.name);
+      const twins = live.filter((d) => d.category_id === r.category_id && !taken.has(d.id) && modelNameKey(d.name) === k);
+      if (twins.length !== 1) continue;
+      move(r.id, twins[0].id);
+      taken.add(twins[0].id);
+      moved.push({ from: r.id, to: twins[0].id });
+    }
+  } finally {
+    db.close();
+  }
+  return moved;
+}
+
 export async function syncGorecellCatalogPrices(
   opts: CatalogSyncOptions = {},
 ): Promise<CatalogSyncResult> {
@@ -233,7 +350,19 @@ export async function syncGorecellCatalogPrices(
   let storagesUpdated = 0;
   let priceRowsUpserted = 0;
   const scraped: ScrapedPrice[] = [];
+  /** device id -> the configuration keys GoRecell offers today (devices read OK this run) */
+  const synced = new Map<string, Set<string>>();
   const scrapedAt = new Date().toISOString();
+
+  const { byId, byUrlSlug } = await loadStepFlowIndex();
+  let imported: string[] = [];
+  if (opts.importMissing !== false && !opts.deviceFilter && !opts.limit && byId.size > 0) {
+    const r = await importMissingGorecellProducts([...byId.values()]);
+    imported = r.created;
+    errors.push(...r.errors);
+  }
+
+  const linksMoved = opts.deviceFilter || opts.limit ? [] : repointRetiredMaps();
 
   const db = getDb();
   let maps = db
@@ -256,11 +385,19 @@ export async function syncGorecellCatalogPrices(
     maps = maps.slice(0, opts.limit);
   }
 
-  const { byId, byUrlSlug } = await loadStepFlowIndex();
   const total = maps.length;
 
-  for (let i = 0; i < maps.length; i++) {
-    const { key, value: gorecellId } = maps[i];
+  // A product refused with 429 / 5xx goes to the back of the queue once, after a pause, so a
+  // short GoRecell rate limit does not cost the device a week of prices.
+  const work = [...maps];
+  let retryPauseDone = false;
+  for (let i = 0; i < work.length; i++) {
+    const isRetry = i >= maps.length;
+    if (isRetry && !retryPauseDone) {
+      retryPauseDone = true;
+      await sleep(30_000);
+    }
+    const { key, value: gorecellId } = work[i];
     const deviceId = key.replace(/^gorecell_product_map:/, "");
 
     const dbDev = getDb();
@@ -274,9 +411,17 @@ export async function syncGorecellCatalogPrices(
     dbDev.close();
 
     if (!device) {
+      // repointRetiredMaps already moved every link that has one clear live twin.
+      const dbChk = getDb();
+      const retired = dbChk.prepare(`SELECT 1 FROM devices WHERE id = ? AND enabled = 0`).get(deviceId);
+      dbChk.close();
       devicesFailed += 1;
-      errors.push(`missing device ${deviceId}`);
-      opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+      errors.push(
+        retired
+          ? `GoRecell link on retired device ${deviceId} with no single live twin; relink it in admin`
+          : `missing device ${deviceId}`,
+      );
+      opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
       continue;
     }
 
@@ -286,9 +431,14 @@ export async function syncGorecellCatalogPrices(
     try {
       const { ok, status, html } = await fetchHtml(url);
       if (!ok) {
+        if (!isRetry && (status === 429 || status >= 500)) {
+          work.push(work[i]);
+          if (delayMs) await sleep(delayMs);
+          continue;
+        }
         devicesFailed += 1;
         errors.push(`${deviceId}: HTTP ${status} @ ${url}`);
-        opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+        opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
         if (delayMs) await sleep(delayMs);
         continue;
       }
@@ -297,17 +447,16 @@ export async function syncGorecellCatalogPrices(
       if (!data) {
         devicesFailed += 1;
         errors.push(`${deviceId}: no query_data @ ${url}`);
-        opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+        opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
         if (delayMs) await sleep(delayMs);
         continue;
       }
 
-      const storageQ = findStorageQuestion(data);
       const conditionQ = findConditionQuestion(data);
       if (!conditionQ) {
         devicesFailed += 1;
         errors.push(`${deviceId}: missing condition @ ${url}`);
-        opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+        opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
         if (delayMs) await sleep(delayMs);
         continue;
       }
@@ -316,37 +465,39 @@ export async function syncGorecellCatalogPrices(
       if (!conditions.length) {
         devicesFailed += 1;
         errors.push(`${deviceId}: no mappable conditions @ ${url}`);
-        opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+        opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
         if (delayMs) await sleep(delayMs);
         continue;
       }
 
-      const storageRules = storageQ ? Object.values(storageQ.rules || {}) : [];
-      const rawLabels = storageRules.map((r) => normalizeStorageLabel(r.title));
+      // Every configuration GoRecell offers: each path through its processor / graphics /
+      // memory + drive / size … questions, including the ones that only appear after an
+      // earlier answer (Mac mini 2024: three processors, each with its own memory/drive list).
+      const configs = enumerateConfigs(data);
       const storages: string[] = [];
       const seen = new Set<string>();
-      for (const label of rawLabels) {
-        if (!label || seen.has(label)) continue;
-        if (isLikelyRamNotStorage(label, rawLabels, device.category_id)) continue;
-        seen.add(label);
-        storages.push(label);
+      const keyed: Array<{ variant: string; config: (typeof configs)[number] }> = [];
+      for (const config of configs) {
+        const variant = configKey(config.parts);
+        if (seen.has(variant)) continue;
+        seen.add(variant);
+        storages.push(variant);
+        keyed.push({ variant, config });
       }
-      if (!storages.length) storages.push("default");
+      if (!storages.length) {
+        storages.push("default");
+        keyed.push({ variant: "default", config: { parts: [], rules: [] } });
+      }
+      const compound = storages.some((v) => isCompoundVariant(v));
+      const headings = keyed[0]?.config.parts.map((p) => specHeading(p.question)) ?? [];
 
       const basePrice = parseBasePrice(html);
       const make = brandFromDevice(device.brand_id, device.name);
       const devicePrices: Array<{ storage: string; grade: StoreCondition; price: number }> = [];
 
-      const rulesToPrice: Array<{ variant: string; rule: QueryRule }> =
-        storageRules.length > 0
-          ? storageRules
-              .map((rule) => ({ variant: normalizeStorageLabel(rule.title), rule }))
-              .filter((x) => storages.includes(x.variant))
-          : [{ variant: "default", rule: { title: "default", price: "0", price_formate: "fixed" } }];
-
-      for (const { variant, rule } of rulesToPrice) {
+      for (const { variant, config } of keyed) {
         for (const { condition, rule: condRule, label } of conditions) {
-          const price = computeQueryFlowPrice(rule, condRule, basePrice);
+          const price = computeQueryFlowPriceMulti([...config.rules, condRule], basePrice);
           if (!price || price < 5) continue;
           const storeGrade = COMPETITOR_TO_STORE[condition];
           devicePrices.push({ storage: variant, grade: storeGrade, price });
@@ -364,8 +515,8 @@ export async function syncGorecellCatalogPrices(
               source: url,
               engine: "gorecell-query-flow",
               payload: {
-                storage: rule.title,
-                storagePrice: rule.price,
+                configuration: config.parts,
+                configurationPrices: config.rules.map((r) => r.price),
                 condition: label,
                 conditionPrice: condRule.price,
                 conditionFormat: condRule.price_formate,
@@ -375,6 +526,16 @@ export async function syncGorecellCatalogPrices(
             scraped_at: scrapedAt,
           });
         }
+      }
+
+      if (!devicePrices.length) {
+        // The page loaded but nothing on it priced (a question layout this sync does not read).
+        // Reporting that is the point: counted as OK it would sit unpriced without anyone knowing.
+        devicesFailed += 1;
+        errors.push(`${deviceId}: GoRecell page loaded but no configuration priced @ ${url}`);
+        opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
+        if (delayMs) await sleep(delayMs);
+        continue;
       }
 
       const allowed = new Set(devicePrices.map((p) => p.storage));
@@ -434,7 +595,9 @@ export async function syncGorecellCatalogPrices(
             .all(deviceId) as Array<{ storage: string }>
         ).map((r) => r.storage);
         const offered = storages.filter((s) => pricedNow.includes(s));
-        const extras = pricedNow.filter((s) => !storages.includes(s));
+        // A configuration device lists exactly GoRecell's configurations: an old "2TB" or "32GB"
+        // price row left by another source is not one of them and would make the picker unanswerable.
+        const extras = compound ? [] : pricedNow.filter((s) => !storages.includes(s));
         const nextStorages = [...offered, ...extras];
         dbWrite
           .prepare(`UPDATE devices SET storages = ? WHERE id = ?`)
@@ -446,23 +609,68 @@ export async function syncGorecellCatalogPrices(
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
           )
           .run(`gorecell_product_url:${deviceId}`, url);
+        // Headings for the step-by-step picker ("Processor", "Configuration" …), one per level.
+        const qKey = `variant_questions:${deviceId}`;
+        if (compound && headings.length > 1) {
+          dbWrite
+            .prepare(
+              `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+            )
+            .run(qKey, JSON.stringify(headings));
+        } else {
+          dbWrite.prepare(`DELETE FROM settings WHERE key = ?`).run(qKey);
+        }
       });
       tx();
       dbWrite.close();
 
+      synced.set(deviceId, new Set(storages));
       storagesUpdated += 1;
       devicesOk += 1;
-      opts.onProgress?.({ done: i + 1, total, deviceId, ok: true });
+      opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: true });
     } catch (e) {
       devicesFailed += 1;
       errors.push(`${deviceId}: ${e instanceof Error ? e.message : String(e)}`);
-      opts.onProgress?.({ done: i + 1, total, deviceId, ok: false });
+      opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
     }
 
     if (delayMs) await sleep(delayMs);
   }
 
   const scrapedRows = scraped.length ? persistScrapedRows(scraped, "gorecell-query-flow") : 0;
+
+  // Retire what GoRecell no longer offers for the devices read this run: scraped rows and
+  // GoRecell price rows under keys that are not one of today's configurations (the old
+  // collapsed "2TB" / "32GB" tiers). Without this the mirror below would copy the stale
+  // scraped rows straight back into the price table.
+  if (synced.size) {
+    const dbClean = getDb();
+    const tx = dbClean.transaction(() => {
+      const oldScraped = dbClean.prepare(
+        `SELECT DISTINCT variant FROM scraped_prices WHERE competitor_name = 'gorecell' AND product_id = ?`,
+      );
+      const delScraped = dbClean.prepare(
+        `DELETE FROM scraped_prices WHERE competitor_name = 'gorecell' AND product_id = ? AND variant = ?`,
+      );
+      const oldPrices = dbClean.prepare(
+        `SELECT DISTINCT storage FROM prices WHERE device_id = ? AND source LIKE 'gorecell%'`,
+      );
+      const delPrices = dbClean.prepare(
+        `DELETE FROM prices WHERE device_id = ? AND storage = ? AND source LIKE 'gorecell%'`,
+      );
+      for (const [deviceId, keep] of synced) {
+        for (const { variant } of oldScraped.all(deviceId) as Array<{ variant: string }>) {
+          if (!keep.has(variant)) delScraped.run(deviceId, variant);
+        }
+        for (const { storage } of oldPrices.all(deviceId) as Array<{ storage: string }>) {
+          if (!keep.has(storage)) delPrices.run(deviceId, storage);
+        }
+      }
+    });
+    tx();
+    dbClean.close();
+  }
 
   // Opt-in only. This used to default to on, so every weekly sync and every
   // "sync catalog" press reset the shop's chosen rule to gorecell / beat 2%.
@@ -483,9 +691,11 @@ export async function syncGorecellCatalogPrices(
     devicesAttempted: total,
     devicesOk,
     devicesFailed,
+    linksMoved,
     storagesUpdated,
     priceRowsUpserted,
     scrapedRows,
+    devicesImported: imported,
     errors: errors.slice(0, 80),
     durationMs: Date.now() - started,
     frontend: getFrontendPricingConfig(),

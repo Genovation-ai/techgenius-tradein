@@ -265,7 +265,7 @@ widgetRouter.post("/submit", (req, res) => {
 
   for (const item of items) {
     const deviceId = item.device_id ? String(item.device_id).slice(0, 64) : "";
-    const storage = item.storage ? String(item.storage).slice(0, 40) : "";
+    const storage = item.storage ? String(item.storage).slice(0, 200) : "";   // full configurations run past 40 characters
     const memory = item.memory ? String(item.memory).slice(0, 40) : "";
     const grade = item.condition_grade ? String(item.condition_grade).slice(0, 40) : "";
 

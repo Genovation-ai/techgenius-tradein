@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Carrier, DeviceCategory, DeviceModel } from "../data/catalog";
 import { carriers } from "../data/catalog";
-import { specKind, specLabel, specQuestionLabel } from "../lib/tradeInTypes";
+import { displayStorage, isConfigValue, specKind, specLabel, specQuestionLabel } from "../lib/tradeInTypes";
+import { ConfigPicker } from "./ConfigPicker";
 import { colorsFor } from "../lib/deviceColors";
 import "./FormSteps.css";
 
@@ -48,15 +49,21 @@ export function DetailsStep({
   // question over a mixed list ("Storage capacity: 16GB") is unanswerable, so
   // split them and ask each separately. Devices with a single axis are
   // unaffected and still see one question.
-  const driveOptions = realStorages.filter((s) => specKind(s, device.category) === "storage");
-  const memoryOptions = realStorages.filter((s) => specKind(s, device.category) === "memory");
+  //
+  // Devices synced per full configuration (Macs, PC laptops, watches: "M4 Pro 12-Core, 16-Core GPU |
+  // 24GB RAM 512GB SSD") are asked level by level instead, by ConfigPicker.
+  const configMode = realStorages.some(isConfigValue);
+  const driveOptions = configMode ? [] : realStorages.filter((s) => specKind(s, device.category) === "storage");
+  const memoryOptions = configMode ? [] : realStorages.filter((s) => specKind(s, device.category) === "memory");
   const isTwoAxis = driveOptions.length > 0 && memoryOptions.length > 0;
 
   const primaryOptions = isTwoAxis ? driveOptions : realStorages;
   const showStoragePicker = primaryOptions.length > 0;
-  const specQuestion = isTwoAxis
-    ? "Storage (SSD)"
-    : specQuestionLabel(realStorages, device.category);
+  const specQuestion = configMode
+    ? "Configuration"
+    : isTwoAxis
+      ? "Storage (SSD)"
+      : specQuestionLabel(realStorages, device.category);
   const specNoun = specQuestion.toLowerCase();
   const effectiveStorage = showStoragePicker ? storage : storage ?? device.storages[0] ?? null;
 
@@ -118,7 +125,8 @@ export function DetailsStep({
 
   /** What has been chosen so far, so it can be seen and changed. */
   const trail: Array<{ q: Q; label: string }> = [];
-  if (showStoragePicker && storage) trail.push({ q: "storage", label: specLabel(storage, device.category) });
+  if (showStoragePicker && storage)
+    trail.push({ q: "storage", label: configMode ? displayStorage(storage) : specLabel(storage, device.category) });
   if (isTwoAxis && memory) trail.push({ q: "memory", label: specLabel(memory, device.category) });
   if (carrierRequired && carrier) trail.push({ q: "carrier", label: carrier });
   if (color) trail.push({ q: "color", label: color });
@@ -157,7 +165,17 @@ export function DetailsStep({
         </div>
       ) : null}
 
-      {current === "storage" && showStoragePicker ? (
+      {current === "storage" && showStoragePicker && configMode ? (
+        <ConfigPicker
+          options={primaryOptions}
+          headings={device.specQuestions}
+          value={storage}
+          onPick={(k) => {
+            onStorage(k);
+            advance("storage");
+          }}
+        />
+      ) : current === "storage" && showStoragePicker ? (
         <div className="form-block">
           <h2 className="form-label">
             {specQuestion} <span className="req">*</span>

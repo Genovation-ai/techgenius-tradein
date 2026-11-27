@@ -110,6 +110,25 @@ catalogRouter.get("/devices", (req, res) => {
     })(),
   })) as Array<Omit<DeviceRow, "storages"> & { storages: string[] }>;
 
+  // Configuration devices (Macs, PC laptops, watches…) carry one heading per level of their
+  // configuration keys ("Processor", "Configuration"), written by the GoRecell sync.
+  if (rows.length > 0) {
+    const qRows = db
+      .prepare(`SELECT key, value FROM settings WHERE key LIKE 'variant_questions:%'`)
+      .all() as Array<{ key: string; value: string }>;
+    const qBy = new Map(qRows.map((r) => [r.key.slice("variant_questions:".length), r.value]));
+    for (const row of rows as Array<(typeof rows)[number] & { spec_questions?: string[] }>) {
+      const v = qBy.get(row.id);
+      if (!v) continue;
+      try {
+        const list = JSON.parse(v);
+        if (Array.isArray(list)) row.spec_questions = list.map(String);
+      } catch {
+        /* ignore a bad row */
+      }
+    }
+  }
+
   const includePrices = include_prices === "true" || include_prices === "1";
   if (includePrices && rows.length > 0) {
     const cfg = getFrontendPricingConfig();

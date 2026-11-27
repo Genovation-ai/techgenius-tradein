@@ -204,7 +204,9 @@ export function CatalogPage() {
               <div style={{ fontSize: "0.82rem", color: "#6b7280" }}>
                 ID: {selected.id}
                 <br />
-                Storages: {(selected.storages || []).join(", ") || "—"}
+                {/* configuration keys contain commas ("M4 Pro 12-Core, 16-Core GPU | …"), so list them one per line */}
+                Configurations ({(selected.storages || []).length}):{" "}
+                {(selected.storages || []).length ? (selected.storages || []).map((s) => <div key={s}>{s}</div>) : "—"}
               </div>
             </div>
             <strong>{selected.max_price_flawless ? `$${selected.max_price_flawless}` : "—"}</strong>

@@ -83,3 +83,22 @@ describe("slugsIn", () => {
     expect(slugsIn("<p>This collection does not have products</p>")).toEqual([]);
   });
 });
+
+describe("pickWiki tier guard", () => {
+  it("never falls back to a higher tier when our exact wiki is missing", () => {
+    // Seen live: "Galaxy S21" searched, only the Ultra wiki in the top hits.
+    const hits = [{ display_title: "Samsung Galaxy S21 Ultra", url: "https://www.ifixit.com/Device/Samsung_Galaxy_S21_Ultra" }];
+    expect(pickWiki("Galaxy S21", hits)).toBeNull();
+  });
+  it("still accepts a longer title that only adds 5G or a year", () => {
+    const hits = [{ display_title: "Samsung Galaxy S21 5G", url: "https://www.ifixit.com/Device/Samsung_Galaxy_S21_5G" }];
+    expect(pickWiki("Galaxy S21", hits)?.url).toContain("S21_5G");
+  });
+});
+
+describe("pickWiki version guard", () => {
+  it("does not take the Note 10.1 tablet for the Note 10 phone", () => {
+    const hits = [{ display_title: "Samsung Galaxy Note 10.1", url: "https://www.ifixit.com/Device/Samsung_Galaxy_Note_10.1" }];
+    expect(pickWiki("Galaxy Note 10", hits)).toBeNull();
+  });
+});

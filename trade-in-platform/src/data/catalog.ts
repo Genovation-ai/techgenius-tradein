@@ -104,6 +104,8 @@ export interface DeviceModel {
   storagePrices?: Record<string, number>;
   /** Full storage × grade matrix when available from API (offer-facing). */
   priceMatrix?: Record<string, Partial<Record<ConditionGrade, number>>>;
+  /** Configuration devices: heading for each level of a "A | B | C" configuration key. */
+  specQuestions?: string[];
 }
 
 export const categories: { id: DeviceCategory; label: string; blurb: string }[] = [

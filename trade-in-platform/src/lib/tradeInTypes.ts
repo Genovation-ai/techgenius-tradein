@@ -281,7 +281,25 @@ export function checkoutComplete(c: ContactInfo): boolean {
  */
 export function displayStorage(storage?: string | null): string {
   if (!storage) return "";
-  return /^default$/i.test(storage.trim()) ? "" : storage;
+  if (/^default$/i.test(storage.trim())) return "";
+  return storage.split(CONFIG_SEP).map((s) => s.trim()).join(" · ");
+}
+
+/** Separator inside a full configuration key ("M4 Pro 12-Core, 16-Core GPU | 24GB RAM 512GB SSD"). */
+export const CONFIG_SEP = " | ";
+
+/**
+ * True when a catalog value is a whole configuration rather than a plain capacity: several answers
+ * joined with " | ", or one answer that names more than a size ("16GB RAM, 512GB SSD",
+ * "2TB Nano-Texture Glass", "AMD Ryzen Z1"). Mirrors the server's isCompoundVariant, plus
+ * named options without any capacity, which the server keeps as written too.
+ */
+export function isConfigValue(value: string): boolean {
+  const s = String(value || "");
+  if (s.includes("|")) return true;
+  if (/^default$/i.test(s.trim()) || /^\s*\d+(?:\.\d+)?\s*(?:GB|TB|mm)\s*$/i.test(s)) return false;
+  const rest = s.replace(/\d+(?:\.\d+)?\s*(?:GB|TB|mm)|\b(?:ssd|hdd|storage|of)\b|[^A-Za-z]+/gi, " ");
+  return /[A-Za-z]{3,}/.test(rest);
 }
 
 /** Join parts with " · ", dropping the empty ones (e.g. a hidden storage). */

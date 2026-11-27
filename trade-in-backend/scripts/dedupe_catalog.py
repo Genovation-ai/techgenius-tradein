@@ -251,8 +251,16 @@ def main() -> int:
         )
         for canonical_id, storage, grade, price, _from in price_fills:
             cur.execute(upsert, (canonical_id, storage, grade, price))
-        for dupe_id, _name, _canonical in to_disable:
+        for dupe_id, _name, canonical_id in to_disable:
             cur.execute("UPDATE devices SET enabled = 0 WHERE id = ?", (dupe_id,))
+            # Carry the GoRecell link over: the price sync only reads enabled rows, so a link
+            # left on the retired duplicate meant the kept device was never priced again.
+            for prefix in ("gorecell_product_map:", "gorecell_product_url:"):
+                cur.execute(
+                    "UPDATE OR IGNORE settings SET key = ? WHERE key = ?",
+                    (prefix + canonical_id, prefix + dupe_id),
+                )
+                cur.execute("DELETE FROM settings WHERE key = ?", (prefix + dupe_id,))
         conn.commit()
     except Exception as exc:
         conn.rollback()

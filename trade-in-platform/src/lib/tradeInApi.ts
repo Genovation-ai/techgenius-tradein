@@ -102,6 +102,8 @@ export interface ApiDevice {
   image_url?: string | null;
   max_price_flawless?: number;
   price_matrix?: Record<string, Partial<Record<string, number>>>;
+  /** Configuration devices: one heading per level of their configuration keys ("Processor", "Configuration"). */
+  spec_questions?: string[];
 }
 
 export interface QuoteRequest {
@@ -222,6 +224,7 @@ export function mapApiDevice(row: ApiDevice, brands?: ApiBrand[]): DeviceModel &
     storagePrices: Object.keys(storagePrices).length ? storagePrices : undefined,
     priceMatrix: Object.keys(priceMatrix).length ? priceMatrix : undefined,
     imageUrl: row.image_url,
+    specQuestions: row.spec_questions?.length ? row.spec_questions : undefined,
   };
 }
 

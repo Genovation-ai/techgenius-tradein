@@ -345,7 +345,7 @@ offersRouter.post("/", requireCapability("offers:write"), (req, res) => {
   }> = [];
   for (const item of items) {
     const deviceId = item?.device_id ? String(item.device_id).slice(0, 64) : "";
-    const storage = item?.storage ? String(item.storage).slice(0, 40) : "";
+    const storage = item?.storage ? String(item.storage).slice(0, 200) : "";   // full configurations ("M4 Pro 12-Core, 16-Core GPU | 24GB RAM 512GB SSD") run past 40
     const grade = item?.condition_grade ? String(item.condition_grade).slice(0, 40) : "";
     if (!deviceId || !storage || !grade) {
       return res.status(400).json({ error: "Each item needs device_id, storage and condition_grade so the server can price it" });
