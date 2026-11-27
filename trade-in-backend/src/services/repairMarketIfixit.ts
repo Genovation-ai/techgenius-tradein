@@ -187,7 +187,34 @@ export interface IfixitSyncResult {
   resolved: number;
   priced: number;
   devicesPriced: number;
+  /** Stored parts dropped this run because they name another model. */
+  removedWrong?: number;
   errors: string[];
+}
+
+/**
+ * Does an iFixit part title name a different model than ours? Catches parts stored by the old
+ * wiki fallback: the Note 10.1 tablet's charging assembly on the Note 10 phone, an Ultra's
+ * battery on the plain S21. Multi-fit titles ("Galaxy S10/S10+/S10e") are trusted, and the words
+ * that only look like tiers ("Ultra Wide camera", "LCD + Digitizer") are ignored.
+ */
+export function partNamesOtherModel(ourName: string, title: string): boolean {
+  const ours = ourName.replace(BRAND, "").toLowerCase().trim();
+  const t = title.toLowerCase().replace(/&quot;/g, '"');
+  if (!ours) return false;
+  const esc = ours.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`${esc}\\.\\d`).test(t)) return true; // "note 10" inside "note 10.1"
+  if (t.includes("/")) return false;
+  const plain = t.replace(/ultra[- ]wide/g, " ").replace(/\+\s*digitizer|wi-?fi\s*\+\s*cellular/g, " ");
+  const oursPlain = ours.replace(/wi-?fi\s*\+\s*cellular/g, " ");
+  return hasExtraTier(oursPlain, plain);
+}
+function hasExtraTier(ours: string, title: string): boolean {
+  for (const m of ["pro", "max", "plus", "ultra", "mini", "xl", "fe"]) {
+    const re = m === "plus" ? /\+|\bplus\b/ : new RegExp(`\\b${m}\\b`);
+    if (re.test(title) && !re.test(ours)) return true;
+  }
+  return false;
 }
 
 /**
@@ -210,6 +237,22 @@ export async function syncIfixitParts(opts: {
     // one of them is still unpriced — checking "has no price of any kind" would
     // skip a phone whose battery is priced and whose screen is not, which is
     // most of them once the Canadian supplier has had its turn.
+    // Drop parts stored for the wrong model by older runs, so this run can fill them properly.
+    const stored = db
+      .prepare(
+        `SELECT m.id, d.name, m.product_title FROM repair_market_prices m JOIN devices d ON d.id = m.device_id
+         WHERE m.source = ?`,
+      )
+      .all(IFIXIT_SOURCE) as Array<{ id: number; name: string; product_title: string }>;
+    const dropRow = db.prepare(`DELETE FROM repair_market_prices WHERE id = ?`);
+    let removedWrong = 0;
+    for (const r of stored) {
+      if (partNamesOtherModel(r.name, r.product_title || "")) {
+        dropRow.run(r.id);
+        removedWrong++;
+      }
+    }
+
     const fillable = [...new Set(Object.values(TAG_TO_PROBLEM))];
     const devices = db
       .prepare(
@@ -269,6 +312,7 @@ export async function syncIfixitParts(opts: {
             if (!p) continue;
             // The shelf vouches for fitment; the name has to vouch for function.
             if (!isThePart(shelf.problem, p.title)) continue;
+            if (partNamesOtherModel(dev.name, p.title)) continue;
             if (!isPlausiblePrice(shelf.problem, p.price)) continue;
             // en-ca quotes CAD, so nothing is converted and the rate is 1. A
             // listing that comes back in another currency is skipped rather
@@ -289,7 +333,7 @@ export async function syncIfixitParts(opts: {
       opts.onProgress?.({ done: i + 1, total: devices.length, priced });
     }
 
-    return { devices: devices.length, resolved, priced, devicesPriced: devicesPriced.size, errors: errors.slice(0, 20) };
+    return { devices: devices.length, resolved, priced, devicesPriced: devicesPriced.size, removedWrong, errors: errors.slice(0, 20) };
   } finally {
     db.close();
   }

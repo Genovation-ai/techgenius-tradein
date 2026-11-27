@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isThePart, pickWiki, problemForTag, slugsIn } from "../services/repairMarketIfixit.js";
+import { isThePart, partNamesOtherModel, pickWiki, problemForTag, slugsIn } from "../services/repairMarketIfixit.js";
 
 describe("problemForTag", () => {
   it("maps the shelves that mean one repair", () => {
@@ -100,5 +100,19 @@ describe("pickWiki version guard", () => {
   it("does not take the Note 10.1 tablet for the Note 10 phone", () => {
     const hits = [{ display_title: "Samsung Galaxy Note 10.1", url: "https://www.ifixit.com/Device/Samsung_Galaxy_Note_10.1" }];
     expect(pickWiki("Galaxy Note 10", hits)).toBeNull();
+  });
+});
+
+describe("partNamesOtherModel", () => {
+  it("flags a part for another model", () => {
+    expect(partNamesOtherModel("Galaxy Note 10", "Galaxy Note 10.1 (2014) and Tab Pro 10.1 (W-Fi) Charging Assembly")).toBe(true);
+    expect(partNamesOtherModel("Galaxy S21", "Samsung Galaxy S21 Ultra Battery")).toBe(true);
+  });
+  it("keeps the right part, multi-fit parts and tier look-alikes", () => {
+    expect(partNamesOtherModel("Galaxy S21", "Samsung Galaxy S21 Battery")).toBe(false);
+    expect(partNamesOtherModel("Galaxy S10", "Galaxy S10/S10+/S10e USB-C Port")).toBe(false);
+    expect(partNamesOtherModel("Pixel 6A", "Google Pixel 6a Ultra Wide Rear Camera - Genuine")).toBe(false);
+    expect(partNamesOtherModel("iPhone 7", "iPhone 7 Screen: LCD + Digitizer Replacement Part, Repair Kit")).toBe(false);
+    expect(partNamesOtherModel("Apple iPad mini Wi-Fi + Cellular", "iPad mini Battery")).toBe(false);
   });
 });
