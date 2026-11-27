@@ -121,13 +121,14 @@ function isRequiredAddon(q: QueryQuestion): boolean {
   );
 }
 
-export function enumerateConfigs(data: QueryData, max = 3000): SpecConfig[] {
+export function enumerateConfigs(data: QueryData, max = 3000, exclude?: QueryQuestion | null): SpecConfig[] {
   const spec = Object.entries(data).filter(([, q]) => {
+    if (q === exclude) return false;
     const kind = classifyQuestion(q.title);
     return kind === "spec" || (kind === "addon" && isRequiredAddon(q) && REQUIRED_SPEC.test(cleanText(q.title)));
   });
   const baseline = Object.values(data).filter(
-    (q) => classifyQuestion(q.title) === "addon" && isRequiredAddon(q) && !REQUIRED_SPEC.test(cleanText(q.title)),
+    (q) => q !== exclude && classifyQuestion(q.title) === "addon" && isRequiredAddon(q) && !REQUIRED_SPEC.test(cleanText(q.title)),
   );
   const out: SpecConfig[] = [];
   const walk = (k: number, chosen: Set<string>, parts: SpecConfig["parts"], rules: QueryRule[]) => {

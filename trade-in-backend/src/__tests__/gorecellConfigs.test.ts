@@ -153,3 +153,19 @@ describe("add-on questions with no free answer", () => {
     expect(computeQueryFlowPriceMulti([...cfgs[0].rules, cond.rules.n])).toBe(550);
   });
 });
+
+describe("condition question without the word condition", () => {
+  it("is never enumerated as a configuration when the sync passes it as excluded", () => {
+    const look = {
+      title: "How does your device look?",
+      rules: { a: { title: "Like New", price: "", price_formate: "fixed" }, b: { title: "Good", price: "-10", price_formate: "fixed" } },
+    };
+    const data: QueryData = {
+      st: { title: "What is the storage?", rules: { s: { title: "128GB", price: "300", price_formate: "fixed" } } },
+      look,
+    };
+    // without the guard "How does your device look?" reads as a spec and doubles the condition
+    expect(enumerateConfigs(data).map((c) => configKey(c.parts))).toEqual(["128GB | Like New", "128GB | Good"]);
+    expect(enumerateConfigs(data, 3000, look).map((c) => configKey(c.parts))).toEqual(["128GB"]);
+  });
+});

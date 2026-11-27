@@ -24,6 +24,8 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const STEP_FLOW = "https://gorecell.ca/step-flow/";
 const PRODUCT_BASE = "https://gorecell.ca/product/";
+/** Most configurations read per product (the largest GoRecell laptop has ~700). */
+const CONFIG_CAP = 3000;
 
 // Mirrors the adapter's broadened map — synonyms GoRecell's step-flow theme
 // has shipped at least once. Keeping them in both places means a single
@@ -181,22 +183,28 @@ async function fetchHtml(url: string, retries = 3): Promise<{ ok: boolean; statu
   let lastStatus = 0;
   let lastHtml = "";
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Accept: "text/html,application/xhtml+xml",
-        "Accept-Language": "en-CA,en;q=0.9",
-      },
-    });
-    lastStatus = res.status;
-    lastHtml = await res.text();
-    if (res.ok) return { ok: true, status: res.status, html: lastHtml };
-    // Back off on rate limits / transient errors
-    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-      await sleep(800 * (attempt + 1) * (attempt + 1));
-      continue;
+    try {
+      // A hung connection used to stall the whole weekly run (and hold its "already running"
+      // lock) until the server restarted; 30 s is far above a normal product page.
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": UA,
+          Accept: "text/html,application/xhtml+xml",
+          "Accept-Language": "en-CA,en;q=0.9",
+        },
+        signal: AbortSignal.timeout(30_000),
+      });
+      lastStatus = res.status;
+      lastHtml = await res.text();
+      if (res.ok) return { ok: true, status: res.status, html: lastHtml };
+      // Back off on rate limits / transient errors
+      if (!(res.status === 429 || res.status >= 500)) break;
+    } catch {
+      // network error or timeout: as transient as a 5xx (status 0 also sends it to the retry queue)
+      lastStatus = 0;
+      lastHtml = "";
     }
-    break;
+    if (attempt < retries) await sleep(800 * (attempt + 1) * (attempt + 1));
   }
   return { ok: false, status: lastStatus, html: lastHtml };
 }
@@ -431,13 +439,13 @@ export async function syncGorecellCatalogPrices(
     try {
       const { ok, status, html } = await fetchHtml(url);
       if (!ok) {
-        if (!isRetry && (status === 429 || status >= 500)) {
+        if (!isRetry && (status === 429 || status >= 500 || status === 0)) {
           work.push(work[i]);
           if (delayMs) await sleep(delayMs);
           continue;
         }
         devicesFailed += 1;
-        errors.push(`${deviceId}: HTTP ${status} @ ${url}`);
+        errors.push(`${deviceId}: ${status ? `HTTP ${status}` : "no response (network error or timeout)"} @ ${url}`);
         opts.onProgress?.({ done: Math.min(i + 1, total), total, deviceId, ok: false });
         if (delayMs) await sleep(delayMs);
         continue;
@@ -473,7 +481,12 @@ export async function syncGorecellCatalogPrices(
       // Every configuration GoRecell offers: each path through its processor / graphics /
       // memory + drive / size … questions, including the ones that only appear after an
       // earlier answer (Mac mini 2024: three processors, each with its own memory/drive list).
-      const configs = enumerateConfigs(data);
+      // The condition question is never a configuration, even when its title lacks the word
+      // "condition" and only its answers gave it away (it would be counted twice otherwise).
+      const configs = enumerateConfigs(data, CONFIG_CAP, conditionQ);
+      if (configs.length >= CONFIG_CAP) {
+        errors.push(`${deviceId}: more than ${CONFIG_CAP} configurations - the rest were not priced @ ${url}`);
+      }
       const storages: string[] = [];
       const seen = new Set<string>();
       const keyed: Array<{ variant: string; config: (typeof configs)[number] }> = [];

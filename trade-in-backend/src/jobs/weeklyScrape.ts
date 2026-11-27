@@ -59,6 +59,8 @@ export interface WeeklyRunRecord {
     catalogRows: number;
     competitorRows?: number;
     competitorErrors?: string[];
+    catalogDevicesFailed?: number;
+    warnings?: string[];
   };
 }
 
@@ -185,24 +187,30 @@ export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
     // trade-in work, and a failure here must not mark the whole run failed.
     let repairMarket: unknown;
     let sentrix: unknown;
+    // Problems that do not fail the run but must be seen (a source quietly pricing nothing).
+    const warnings: string[] = [];
     // The Canadian supplier first: its prices need no conversion and it covers
     // the categories iFixit does not stock. Each source is tried on its own so
     // one being down does not cost us the other's prices.
     try {
       const { syncSentrixPrices } = await import("../services/repairMarketSentrix.js");
       const r = await syncSentrixPrices({});
-      sentrix = { devices: r.devices, priced: r.priced, pairs: r.pairs };
+      sentrix = { devices: r.devices, priced: r.priced, pairs: r.pairs, errors: r.errors?.slice(0, 5) };
+      if (r.errors?.length) warnings.push(`mobilesentrix: ${r.errors.slice(0, 2).join("; ")}`);
       console.log(`[weekly-scrape] mobilesentrix: ${r.priced} prices across ${r.devices} devices`);
     } catch (e) {
       console.warn("[weekly-scrape] mobilesentrix refresh failed:", e);
+      warnings.push(`mobilesentrix failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     try {
       const { syncIfixitParts } = await import("../services/repairMarketIfixit.js");
       const r = await syncIfixitParts({ onlyMissing: true });
-      repairMarket = { devices: r.devices, resolved: r.resolved, priced: r.priced };
-      console.log(`[weekly-scrape] ifixit: ${r.priced} prices across ${r.devicesPriced} devices it could fill`);
+      repairMarket = { devices: r.devices, resolved: r.resolved, priced: r.priced, removedWrong: r.removedWrong, pagesTried: r.pagesTried, pagesRead: r.pagesRead, errors: r.errors.slice(0, 5) };
+      if (r.errors.length) warnings.push(`ifixit: ${r.errors.slice(0, 2).join("; ")}`);
+      console.log(`[weekly-scrape] ifixit: ${r.priced} prices across ${r.devicesPriced} devices it could fill (${r.removedWrong ?? 0} wrong-model parts removed)`);
     } catch (e) {
       console.warn("[weekly-scrape] repair part refresh failed:", e);
+      warnings.push(`ifixit failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     const comp = competitors as { ok?: boolean; rowsPersisted?: number; errors?: string[] } | undefined;
     const problems: string[] = [];
@@ -210,6 +218,13 @@ export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
       problems.push("no GoRecell-mapped devices to refresh (run map-gorecell)");
     } else if (catalog.devicesOk === 0) {
       problems.push(`GoRecell catalogue sync priced 0 of ${catalog.devicesAttempted} devices`);
+    } else if (catalog.devicesFailed > Math.max(5, catalog.devicesAttempted * 0.1)) {
+      // "ok" used to mean "at least one device priced", so half the catalogue could fail unseen.
+      problems.push(
+        `GoRecell catalogue sync failed ${catalog.devicesFailed} of ${catalog.devicesAttempted} devices: ${catalog.errors.slice(0, 3).join("; ")}`,
+      );
+    } else if (catalog.devicesFailed > 0) {
+      warnings.push(`GoRecell: ${catalog.devicesFailed} device(s) failed: ${catalog.errors.filter((e) => !e.startsWith("info:")).slice(0, 3).join("; ")}`);
     }
     if (comp && comp.ok === false) {
       problems.push(`competitor scrape saved no prices: ${(comp.errors || []).slice(0, 3).join("; ")}`);
@@ -225,6 +240,8 @@ export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
         catalogRows: catalog.scrapedRows,
         competitorRows: comp?.rowsPersisted,
         competitorErrors: comp?.errors?.slice(0, 10),
+        catalogDevicesFailed: catalog.devicesFailed,
+        warnings: warnings.length ? warnings : undefined,
       },
     });
     return { catalog, competitors, repairMarket, sentrix };

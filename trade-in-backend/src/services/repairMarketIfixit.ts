@@ -189,6 +189,9 @@ export interface IfixitSyncResult {
   devicesPriced: number;
   /** Stored parts dropped this run because they name another model. */
   removedWrong?: number;
+  /** Product pages fetched, and how many of them gave a price block. */
+  pagesTried?: number;
+  pagesRead?: number;
   errors: string[];
 }
 
@@ -291,6 +294,8 @@ export async function syncIfixitParts(opts: {
     const now = new Date().toISOString();
     let resolved = 0;
     let priced = 0;
+    let pagesTried = 0;
+    let pagesRead = 0;
     const devicesPriced = new Set<string>();
 
     for (let i = 0; i < devices.length; i++) {
@@ -309,7 +314,9 @@ export async function syncIfixitParts(opts: {
           for (const slug of slugs.slice(0, 3)) {
             await new Promise((r) => setTimeout(r, delay));
             const p = await readProduct(slug);
+            pagesTried++;
             if (!p) continue;
+            pagesRead++;
             // The shelf vouches for fitment; the name has to vouch for function.
             if (!isThePart(shelf.problem, p.title)) continue;
             if (partNamesOtherModel(dev.name, p.title)) continue;
@@ -333,7 +340,12 @@ export async function syncIfixitParts(opts: {
       opts.onProgress?.({ done: i + 1, total: devices.length, priced });
     }
 
-    return { devices: devices.length, resolved, priced, devicesPriced: devicesPriced.size, removedWrong, errors: errors.slice(0, 20) };
+    // Product pages fetched but none read is a broken reader (iFixit changed its markup and this
+    // priced 0 for weeks with no error), not "nothing to fill" - say so.
+    if (pagesTried >= 10 && pagesRead === 0) {
+      errors.unshift(`iFixit: read 0 of ${pagesTried} product pages - the page layout probably changed`);
+    }
+    return { devices: devices.length, resolved, priced, devicesPriced: devicesPriced.size, removedWrong, pagesTried, pagesRead, errors: errors.slice(0, 20) };
   } finally {
     db.close();
   }
