@@ -536,7 +536,7 @@ export function applyCompetitorSourceToPrices(competitor: string): { upserted: n
       byKey.set(key, rounded);
       stmt.run(r.product_id, variant, store, rounded, competitor);
       upserted += 1;
-      touched.add(`${r.product_id}|${variant}`);
+      touched.add(`${r.product_id}\u0000${variant}`);
     }
 
     // For sources that only published excellent (Bell/TELUS), seed scaled grades
@@ -555,7 +555,7 @@ export function applyCompetitorSourceToPrices(competitor: string): { upserted: n
         const scaled = Math.max(1, Math.round(price * mult));
         stmt.run(r.product_id, variant, storeGrade, scaled, `${competitor}:scaled`);
         upserted += 1;
-        touched.add(`${r.product_id}|${variant}`);
+        touched.add(`${r.product_id}\u0000${variant}`);
       }
     }
 
@@ -566,7 +566,11 @@ export function applyCompetitorSourceToPrices(competitor: string): { upserted: n
     // Ultra 2 paying $43 defective against $15 fair. Enforce the ladder over
     // everything this sync touched.
     for (const key of touched) {
-      const [deviceId, variant] = key.split("|");
+      // NUL separator: configuration labels ("Aluminium, GPS + Cell | 42mm") contain "|", and splitting
+      // on it left every configuration device unchecked (Watch Series 10 paid $20 defective vs $13 fair).
+      const cut = key.indexOf("\u0000");
+      const deviceId = key.slice(0, cut);
+      const variant = key.slice(cut + 1);
       enforceGradeLadder(db, deviceId, variant);
     }
   });
