@@ -41,6 +41,7 @@ on:
         options:
           - daily
           - weekly
+          - weekly-force
           - map-gorecell
 
 jobs:
@@ -74,8 +75,12 @@ jobs:
         env:
           API_URL: ${{ secrets.TG_API_URL }}
           CRON_SECRET: ${{ secrets.TG_CRON_SECRET }}
-          ENDPOINT: ${{ steps.pick.outputs.endpoint }}
+          PICKED: ${{ steps.pick.outputs.endpoint }}
         run: |
+          # weekly-force: run the weekly refresh even if one succeeded in the last 20 hours
+          # (to apply a pricing fix right away). The endpoint is still /weekly.
+          ENDPOINT="${PICKED%-force}"
+          BODY='{}'; [ "$PICKED" = "weekly-force" ] && BODY='{"force":true}'
           # daily / map-gorecell answer in well under a minute: one POST, and
           # the JSON must say ok (a 200 with ok:false means prices did not
           # refresh). weekly runs 5-20 minutes, longer than Railway's edge
@@ -92,7 +97,7 @@ jobs:
             echo "POST $base/$1" >&2
             curl --silent --show-error --max-time 600 --retry 2 --retry-delay 30 \
                  --write-out "%{http_code}" --output response.json \
-                 -X POST "$base/$1" "${hdr[@]}" --data '{}'
+                 -X POST "$base/$1" "${hdr[@]}" --data "$BODY"
           }
           show() { echo "--- response ---" >&2; cat response.json >&2 || true; echo >&2; }
 
