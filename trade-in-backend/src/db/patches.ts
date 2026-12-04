@@ -632,22 +632,38 @@ function repointStalePlaceholderImages(db: Database): void {
   ].find((c) => existsSync(c));
   if (!devicesDir) return;
 
+  const update = db.prepare("UPDATE devices SET image_url = ? WHERE id = ?");
   const stale = db
     .prepare("SELECT id, image_url FROM devices WHERE image_url LIKE '/devices/_silhouette-%'")
     .all() as Array<{ id: string; image_url: string }>;
-  if (!stale.length) return;
+  // Devices added after the last image backfill (iPhone 18 Pro, Pixel 11, ...)
+  // carry no image at all, and the picker shows a bare initial at the top of
+  // the brand list. Give each its own photo or, failing that, its own plate.
+  const bare = db
+    .prepare("SELECT id FROM devices WHERE image_url IS NULL OR trim(image_url) = ''")
+    .all() as Array<{ id: string }>;
+  if (!stale.length && !bare.length) return;
 
-  const update = db.prepare("UPDATE devices SET image_url = ? WHERE id = ?");
   let moved = 0;
+  let filled = 0;
   const apply = db.transaction(() => {
     for (const d of stale) {
       if (!existsSync(path.join(devicesDir, `${d.id}.png`))) continue;
       update.run(`/devices/${d.id}.png`, d.id);
       moved++;
     }
+    for (const d of bare) {
+      const own = `${d.id}.png`;
+      const plate = `_silhouette-${d.id}.png`;
+      const file = existsSync(path.join(devicesDir, own)) ? own : existsSync(path.join(devicesDir, plate)) ? plate : null;
+      if (!file) continue;
+      update.run(`/devices/${file}`, d.id);
+      filled++;
+    }
   });
   apply();
   if (moved) console.log(`[images] repointed ${moved} device(s) from a plate to a real photo`);
+  if (filled) console.log(`[images] gave ${filled} device(s) with no image their own photo or plate`);
 }
 
 /**
