@@ -18,6 +18,11 @@ settingsRouter.get("/", requireCapability("settings:read"), (_req, res) => {
   db.close();
   const obj: Record<string, string> = {};
   for (const r of rows) {
+    // Generated deployment secrets (master API key, cron secret, admin
+    // password) live in this table too. They were returned verbatim, so any
+    // session with settings:read - including a free self-signup tenant -
+    // could read the master key. They never leave the server.
+    if (r.key !== "api_keys" && isSecretSettingKey(r.key)) continue;
     if (r.key === "api_keys") {
       // Never return raw API keys to the browser — only a count.
       try {
@@ -34,6 +39,11 @@ settingsRouter.get("/", requireCapability("settings:read"), (_req, res) => {
 });
 
 const BLOCKED_SETTINGS_KEYS = new Set(["api_keys", "admin_password", "cron_secret", "master_key"]);
+
+/** Server-only rows: bootSecrets stores generated secrets as `secret:*`. */
+export function isSecretSettingKey(key: string): boolean {
+  return key.startsWith("secret:") || BLOCKED_SETTINGS_KEYS.has(key);
+}
 
 settingsRouter.put("/", requireCapability("settings:write"), (req, res) => {
   const db = getDb();
@@ -54,7 +64,7 @@ settingsRouter.put("/", requireCapability("settings:write"), (req, res) => {
       db.close();
       return res.status(400).json({ error: "Invalid settings key" });
     }
-    if (BLOCKED_SETTINGS_KEYS.has(key)) {
+    if (isSecretSettingKey(key) || key.startsWith("patch:")) {
       db.close();
       return res.status(403).json({ error: `Settings key '${key}' cannot be written via this endpoint` });
     }
