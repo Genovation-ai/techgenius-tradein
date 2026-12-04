@@ -41,6 +41,7 @@ import { startBackupSchedule } from "./services/backup.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
 import { ensureCompetitorSourcesSeeded } from "./services/competitorPricing.js";
 import { startWeeklyScrapeScheduler } from "./jobs/weeklyScrape.js";
+import { seedManualPrices } from "./services/seedManualPrices.js";
 
 migrate();
 seedCatalog();
@@ -58,6 +59,9 @@ seedCatalog();
     // After hydration, never before: these rows are keyed to device ids that
     // only exist once the snapshot is in.
     seedRepairMarketPrices(boot);
+    // Sizes GoRecell never lists get a low, hand-picked price instead of a dead end.
+    const seeded = seedManualPrices(boot);
+    if (seeded) console.log(`[boot] manual competitor prices written: ${seeded}`);
   } finally { boot.close(); }
 }
 seedAdminUser();
