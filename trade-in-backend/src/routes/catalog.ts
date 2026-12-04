@@ -110,6 +110,35 @@ catalogRouter.get("/devices", (req, res) => {
     })(),
   })) as Array<Omit<DeviceRow, "storages"> & { storages: string[] }>;
 
+  // Offer only the sizes we can actually price. A size with no trusted price
+  // and no scraped price answers "No price found" after the shopper has
+  // answered every question - and most such sizes are leftovers from the
+  // starter catalog that the model never came in (iPad 3 "256GB"). Admin
+  // (include_unquotable=1) still sees every label so staff can price them.
+  if (!showUnquotable && rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const ph = ids.map(() => "?").join(",");
+    const priced = db
+      .prepare(
+        `SELECT device_id, LOWER(TRIM(storage)) AS s FROM prices
+           WHERE base_price > 0 AND ${trustedPriceSql()} AND device_id IN (${ph})
+         UNION
+         SELECT product_id, LOWER(TRIM(variant)) FROM scraped_prices WHERE product_id IN (${ph})`,
+      )
+      .all(...ids, ...ids) as Array<{ device_id: string; s: string }>;
+    const ok = new Map<string, Set<string>>();
+    for (const r of priced) {
+      if (!ok.has(r.device_id)) ok.set(r.device_id, new Set());
+      ok.get(r.device_id)!.add(r.s);
+    }
+    for (const row of rows) {
+      const have = ok.get(row.id);
+      if (!have) continue;
+      const kept = row.storages.filter((s) => have.has(String(s).trim().toLowerCase()));
+      if (kept.length > 0) row.storages = kept;   // never empty a device's list: leave odd matches to the quote API
+    }
+  }
+
   // Configuration devices (Macs, PC laptops, watches…) carry one heading per level of their
   // configuration keys ("Processor", "Configuration"), written by the GoRecell sync.
   if (rows.length > 0) {

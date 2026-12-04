@@ -7,8 +7,15 @@
  * $597 for a Pixel 3a XL — GoRecell pays under $100 for a Pixel 5. They stay
  * in the table as a starting point for staff; once staff save a price it is
  * "manual" and quotes normally.
+ *
+ * "catalog-seed" is the placeholder written when the starter catalog was loaded:
+ * one number per device times fixed grade multipliers (defective = 40% of
+ * flawless). On 2026-12-04 nineteen old tablets (iPad 3, Pixel C, Galaxy Tab S…)
+ * all quoted the same $78 flawless / $31 broken from it, including sizes those
+ * models never came in, and the iPad mini 4 "256GB" paid $31 broken where every
+ * real size paid $6-7.
  */
-export const UNTRUSTED_PRICE_SOURCES = ["techapi-import", "bootstrap"] as const;
+export const UNTRUSTED_PRICE_SOURCES = ["techapi-import", "bootstrap", "catalog-seed"] as const;
 
 /** SQL condition on a prices row (optionally aliased) that excludes them. */
 export function trustedPriceSql(alias?: string): string {
