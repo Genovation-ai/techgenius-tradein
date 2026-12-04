@@ -59,6 +59,35 @@ function isQuotableDevice(deviceId: string): boolean {
   }
 }
 
+/**
+ * The storage must be one the device actually offers.
+ *
+ * Retired storage labels keep their old rows in `prices`, and the quote and
+ * submit endpoints are public. On 2026-12-01 the Watch Series 10 offered only
+ * configuration labels ("Aluminium, GPS Only | 42mm" - $176 flawless), yet a
+ * request naming the retired plain "42mm" label was quoted $274 from a stale
+ * manual row. A device with no storage list is left alone.
+ */
+function isOfferedStorage(deviceId: string, storage: string): boolean {
+  const db = getDb();
+  try {
+    const row = db.prepare("SELECT storages FROM devices WHERE id = ?").get(deviceId) as
+      | { storages: string | null }
+      | undefined;
+    let list: unknown = [];
+    try {
+      list = JSON.parse(row?.storages || "[]");
+    } catch {
+      return true;
+    }
+    if (!Array.isArray(list) || list.length === 0) return true;
+    const want = storage.trim().toLowerCase();
+    return list.some((s) => String(s).trim().toLowerCase() === want);
+  } finally {
+    db.close();
+  }
+}
+
 /** Worst -> best. */
 const GRADE_LADDER = ["defective", "fair", "average", "good", "flawless"];
 
@@ -147,6 +176,9 @@ function storageCap(deviceId: string, storage: string, grade: string): number {
 
 export function computeServerQuote(input: QuoteInput): QuoteResult | null {
   if (!isQuotableDevice(String(input.deviceId))) {
+    return null;
+  }
+  if (!isOfferedStorage(String(input.deviceId), String(input.storage))) {
     return null;
   }
 
