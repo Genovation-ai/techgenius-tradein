@@ -33,7 +33,83 @@ export const MANUAL_PRICES: Array<{
     prices: { flawless: 98, good: 69, average: 34, fair: 10, defective: 10 },
     note: "Copied from the S20 default tier until GoRecell lists 128GB",
   },
+  /*
+   * 2026-12-04: these quoted from estimated "data-driven-baseline" rows, well
+   * above what anyone pays (A55 broken $71; Pixel Watch 2 41mm $137 while the
+   * same watch as "GPS" was $49). GoRecell and UniverCell do not list the A55,
+   * so its ladder sits between GoRecell's A54 ($180 like new, $135 good, $100
+   * fair) and A56 ($250/$260 like new, -16% good, -35% fair) and below
+   * UniverCell's A57 ($270/$290). Broken follows the A-series norm (~$10-27).
+   */
+  {
+    productId: "a55",
+    variant: "128GB",
+    prices: { flawless: 205, good: 165, average: 125, fair: 30, defective: 15 },
+    note: "Between GoRecell A54 and A56 (A55 not listed by GoRecell/UniverCell)",
+  },
+  {
+    productId: "a55",
+    variant: "256GB",
+    prices: { flawless: 215, good: 172, average: 130, fair: 30, defective: 15 },
+    note: "Between GoRecell A54 and A56 (A55 not listed by GoRecell/UniverCell)",
+  },
+  // The Pixel Watch 2 only came in 41mm; "41mm" and "default" are the GPS model
+  // under another label, so they take GoRecell's GPS ladder ($50, -23%, -50%).
+  {
+    productId: "pixel-watch-2",
+    variant: "41mm",
+    prices: { flawless: 50, good: 38, average: 25, fair: 20, defective: 5 },
+    note: "Same watch as GoRecell's Pixel Watch 2 GPS",
+  },
+  {
+    productId: "pixel-watch-2",
+    variant: "default",
+    prices: { flawless: 50, good: 38, average: 25, fair: 20, defective: 5 },
+    note: "Same watch as GoRecell's Pixel Watch 2 GPS",
+  },
 ];
+
+/**
+ * Sizes a model never came in. The Galaxy Watch6 Classic is 43mm or 47mm only;
+ * 42mm and 46mm are Watch4 Classic sizes and quoted $98 from an estimate, double
+ * the real 47mm price. Removed from the device at boot (with their estimated
+ * prices) unless a real GoRecell scrape ever lists them.
+ */
+export const RETIRED_SIZES: Array<{ productId: string; variant: string }> = [
+  { productId: "watch6-classic", variant: "42mm" },
+  { productId: "watch6-classic", variant: "46mm" },
+];
+
+export function retireNonexistentSizes(db: Database.Database): number {
+  let removed = 0;
+  for (const r of RETIRED_SIZES) {
+    const device = db.prepare("SELECT storages FROM devices WHERE id = ?").get(r.productId) as
+      | { storages: string | null }
+      | undefined;
+    if (!device) continue;
+    let storages: string[] = [];
+    try {
+      storages = JSON.parse(device.storages || "[]");
+    } catch {
+      continue;
+    }
+    const real = db
+      .prepare(
+        "SELECT 1 FROM scraped_prices WHERE competitor_name = 'gorecell' AND product_id = ? AND lower(variant) = lower(?) AND engine != 'manual' LIMIT 1",
+      )
+      .get(r.productId, r.variant);
+    if (real) continue;
+    const kept = storages.filter((s) => s.toLowerCase() !== r.variant.toLowerCase());
+    if (kept.length === storages.length || kept.length === 0) continue;
+    db.prepare("UPDATE devices SET storages = ? WHERE id = ?").run(JSON.stringify(kept), r.productId);
+    db.prepare("DELETE FROM prices WHERE device_id = ? AND lower(storage) = lower(?) AND source != 'manual'").run(
+      r.productId,
+      r.variant,
+    );
+    removed += 1;
+  }
+  return removed;
+}
 
 export function seedManualPrices(db: Database.Database): number {
   let written = 0;

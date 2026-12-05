@@ -13,7 +13,7 @@ const tmp = mkdtempSync(join(tmpdir(), "tg-manual-seed-"));
 process.env.TG_DB_PATH = join(tmp, "tradein.db");
 
 const { migrate, getDb } = await import("../db/migrate.js");
-const { seedManualPrices } = await import("../services/seedManualPrices.js");
+const { seedManualPrices, retireNonexistentSizes } = await import("../services/seedManualPrices.js");
 const { computeServerQuote } = await import("../services/quoteEngine.js");
 
 beforeAll(() => {
@@ -59,6 +59,53 @@ describe("manual price seed", () => {
         .prepare("SELECT trade_in_price FROM scraped_prices WHERE product_id = 'galaxy-s20-ultra' AND condition = 'excellent'")
         .get() as { trade_in_price: number };
       expect(row.trade_in_price).toBe(222);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("2026-12-04 estimates replaced", () => {
+  beforeAll(() => {
+    const db = getDb();
+    db.prepare("INSERT OR IGNORE INTO categories (id, name, sort_order) VALUES ('smartwatch', 'Smartwatch', 2)").run();
+    db.prepare("INSERT OR IGNORE INTO brands (id, name, category_id, enabled) VALUES ('samsung-watch', 'Samsung', 'smartwatch', 1)").run();
+    const dev = db.prepare(
+      "INSERT OR REPLACE INTO devices (id, category_id, brand_id, name, storages, enabled) VALUES (?, ?, ?, ?, ?, 1)",
+    );
+    dev.run("a55", "smartphone", "samsung-smartphone", "Galaxy A55", JSON.stringify(["128GB", "256GB"]));
+    dev.run("watch6-classic", "smartwatch", "samsung-watch", "Galaxy Watch6 Classic", JSON.stringify(["47mm", "43mm", "42mm", "46mm"]));
+    const price = db.prepare(
+      `INSERT OR REPLACE INTO prices (device_id, storage, condition_grade, base_price, source, updated_at)
+       VALUES (?, ?, ?, ?, 'data-driven-baseline', datetime('now'))`,
+    );
+    price.run("a55", "128GB", "defective", 72);
+    price.run("watch6-classic", "42mm", "flawless", 100);
+    db.close();
+  });
+
+  it("quotes the Galaxy A55 from the researched ladder, not the $72-broken estimate", () => {
+    const db = getDb();
+    try {
+      seedManualPrices(db);
+    } finally {
+      db.close();
+    }
+    const q = (s: string, g: string) =>
+      computeServerQuote({ deviceId: "a55", storage: s, conditionGrade: g })?.quotedPrice ?? null;
+    expect(q("128GB", "defective")!).toBeLessThanOrEqual(15);
+    expect(q("128GB", "flawless")!).toBeGreaterThan(180);
+    expect(q("256GB", "flawless")!).toBeGreaterThanOrEqual(q("128GB", "flawless")!);
+  });
+
+  it("removes Watch6 Classic sizes the model never came in, and their estimates", () => {
+    const db = getDb();
+    try {
+      expect(retireNonexistentSizes(db)).toBe(2);
+      const row = db.prepare("SELECT storages FROM devices WHERE id = 'watch6-classic'").get() as { storages: string };
+      expect(JSON.parse(row.storages)).toEqual(["47mm", "43mm"]);
+      expect(db.prepare("SELECT 1 FROM prices WHERE device_id = 'watch6-classic' AND storage = '42mm'").get()).toBeUndefined();
+      expect(retireNonexistentSizes(db)).toBe(0);
     } finally {
       db.close();
     }
