@@ -111,3 +111,36 @@ describe("2026-12-04 estimates replaced", () => {
     }
   });
 });
+
+describe("researched prices for devices that had none", () => {
+  it("adds the real size, prices it, and the catalog then offers only real sizes", async () => {
+    const { MARKET_PRICES } = await import("../services/marketPrices.js");
+    const db = getDb();
+    try {
+      db.prepare("INSERT OR IGNORE INTO categories (id, name, sort_order) VALUES ('tablet', 'Tablet', 3)").run();
+      db.prepare("INSERT OR IGNORE INTO brands (id, name, category_id, enabled) VALUES ('apple-tablet', 'Apple', 'tablet', 1)").run();
+      db.prepare(
+        "INSERT OR REPLACE INTO devices (id, category_id, brand_id, name, storages, enabled) VALUES ('apple-ipad-3-wi-fi-1gb-1gb', 'tablet', 'apple-tablet', 'Apple iPad 3 Wi-Fi', ?, 1)",
+      ).run(JSON.stringify(["64GB", "128GB", "256GB"]));
+      expect(seedManualPrices(db)).toBe(15); // 16/32/64GB x 5 grades
+      const row = db.prepare("SELECT storages FROM devices WHERE id = 'apple-ipad-3-wi-fi-1gb-1gb'").get() as { storages: string };
+      expect(JSON.parse(row.storages)).toEqual(["64GB", "128GB", "256GB", "16GB", "32GB"]);
+      expect(seedManualPrices(db)).toBe(0);
+    } finally {
+      db.close();
+    }
+    const q = (s: string, g: string) =>
+      computeServerQuote({ deviceId: "apple-ipad-3-wi-fi-1gb-1gb", storage: s, conditionGrade: g })?.quotedPrice ?? null;
+    expect(q("64GB", "flawless")).toBeGreaterThan(0);
+    expect(q("64GB", "flawless")!).toBeLessThanOrEqual(10);
+    expect(q("256GB", "flawless")).toBeNull();
+    // every ladder runs downhill and never pays more broken than working
+    for (const m of MARKET_PRICES) {
+      const p = m.prices;
+      expect([p.flawless, p.good, p.average, p.fair, p.defective]).toEqual(
+        [p.flawless, p.good, p.average, p.fair, p.defective].slice().sort((a, b) => b - a),
+      );
+      expect(p.defective).toBeGreaterThan(0);
+    }
+  });
+});

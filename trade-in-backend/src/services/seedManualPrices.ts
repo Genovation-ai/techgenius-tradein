@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import { persistScrapedRows } from "../pricing-engine/orchestrator.js";
 import { STORE_TO_COMPETITOR, type CompetitorCondition, type StoreCondition } from "../pricing-engine/types.js";
+import { MARKET_PRICES } from "./marketPrices.js";
 
 /**
  * Hand-entered competitor prices for sizes the weekly GoRecell sync cannot find.
@@ -113,7 +114,13 @@ export function retireNonexistentSizes(db: Database.Database): number {
 
 export function seedManualPrices(db: Database.Database): number {
   let written = 0;
-  for (const m of MANUAL_PRICES) {
+  const entries = [
+    ...MANUAL_PRICES.map((m) => ({ ...m, addSize: false })),
+    // Researched sizes are real ones; the old catalog rows often listed made-up
+    // sizes instead (an iPad 3 "256GB"), so a missing real size is added.
+    ...MARKET_PRICES.map((m) => ({ ...m, addSize: true })),
+  ];
+  for (const m of entries) {
     const device = db
       .prepare("SELECT name, brand_id, storages FROM devices WHERE id = ?")
       .get(m.productId) as { name: string; brand_id: string | null; storages: string | null } | undefined;
@@ -124,7 +131,12 @@ export function seedManualPrices(db: Database.Database): number {
     } catch {
       storages = [];
     }
-    const variant = storages.find((s) => s.toLowerCase() === m.variant.toLowerCase());
+    let variant = storages.find((s) => s.toLowerCase() === m.variant.toLowerCase());
+    if (!variant && m.addSize) {
+      variant = m.variant;
+      storages.push(variant);
+      db.prepare("UPDATE devices SET storages = ? WHERE id = ?").run(JSON.stringify(storages), m.productId);
+    }
     if (!variant) continue;
     const existing = db
       .prepare(
