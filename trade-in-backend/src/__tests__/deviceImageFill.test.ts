@@ -18,7 +18,7 @@ const { migrate, getDb } = await import("../db/migrate.js");
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 describe("devices with no image", () => {
-  it("get their own plate at boot, and unknown ones are left alone", () => {
+  it("get their own photo (or plate) at boot, and unknown ones are left alone", () => {
     migrate();
     const db = getDb();
     db.prepare("INSERT OR IGNORE INTO categories (id, name, sort_order) VALUES ('smartphone', 'Smartphone', 1)").run();
@@ -28,13 +28,16 @@ describe("devices with no image", () => {
     );
     add.run("iphone-18-pro", "iPhone 18 Pro", null);
     add.run("no-such-phone-xyz", "No Such Phone", "");
+    // Still pointing at its plate from before the photo shipped.
+    add.run("pixel-11", "Pixel 11", "/devices/_silhouette-pixel-11.png");
     db.close();
 
     migrate();
     const db2 = getDb();
     const img = (id: string) =>
       (db2.prepare("SELECT image_url FROM devices WHERE id = ?").get(id) as { image_url: string | null }).image_url;
-    expect(img("iphone-18-pro")).toBe("/devices/_silhouette-iphone-18-pro.png");
+    expect(img("iphone-18-pro")).toBe("/devices/iphone-18-pro.png");
+    expect(img("pixel-11")).toBe("/devices/pixel-11.png");
     expect(img("no-such-phone-xyz") || "").toBe("");
     db2.close();
   });
