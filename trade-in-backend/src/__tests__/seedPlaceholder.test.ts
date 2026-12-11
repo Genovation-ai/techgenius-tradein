@@ -63,8 +63,15 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-type Dev = { id: string; storages: string[] };
-const list = async (q = "") => (await (await fetch(`${base}/api/catalog/devices${q}`)).json()) as Dev[];
+type Dev = {
+  id: string;
+  storages: string[];
+  price_matrix?: Record<string, Record<string, number>>;
+  prices?: Array<{ source: string }>;
+};
+const STAFF = { "x-api-key": process.env.TG_API_KEY || "tg-dev-key-2026" };
+const list = async (q = "", headers: Record<string, string> = {}) =>
+  (await (await fetch(`${base}/api/catalog/devices${q}`, { headers })).json()) as Dev[];
 
 describe("starter-catalog placeholder prices", () => {
   it("are never quoted", () => {
@@ -84,8 +91,17 @@ describe("starter-catalog placeholder prices", () => {
     expect(byId.get("tab-x")?.storages).toEqual(["64GB"]);   // scrape-only size kept
   });
 
+  it("a shopper cannot ask for the staff view", async () => {
+    const rows = await list("?include_unquotable=1&include_prices=1");
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    expect(byId.has("ipad-3")).toBe(false);
+    expect(Object.keys(byId.get("mini-4")?.price_matrix ?? {})).toEqual(["128GB"]);   // no placeholder row
+    expect(byId.get("mini-4")?.prices?.every((p) => p.source === "")).toBe(true);    // no source names
+  });
+
   it("admin listing still shows every label", async () => {
-    const rows = await list("?include_unquotable=1");
+    const rows = await list("?include_unquotable=1&include_prices=1", STAFF);
+    expect(rows.find((r) => r.id === "mini-4")?.prices?.some((p) => p.source === "catalog-seed")).toBe(true);
     expect(rows.find((r) => r.id === "mini-4")?.storages).toEqual(["128GB", "256GB"]);
     expect(rows.some((r) => r.id === "ipad-3")).toBe(true);
   });

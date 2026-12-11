@@ -492,6 +492,9 @@ if (adminDir) {
     // Never hand index.html to an asset request — a missing image should 404,
     // not silently return HTML that the browser then fails to decode.
     if (path.extname(req.path)) return next();
+    // Nor to a dotfile probe (/.env, /.git/config): answering those with a 200
+    // page reads as an exposed secret to every scanner and to anyone auditing.
+    if (/(^|\/)\.(?!well-known\/)/.test(req.path)) return next();
     res.sendFile(path.join(adminDir, "index.html"));
   });
 } else {

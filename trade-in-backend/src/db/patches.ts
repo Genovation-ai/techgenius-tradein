@@ -1,3 +1,4 @@
+import { trustedPriceSql } from "../services/priceTrust.js";
 import type { Database } from "better-sqlite3";
 import { ensureOAuthSchema } from "../oauth/tokens.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -286,6 +287,7 @@ export function applySchemaPatches(db: Database): void {
   disableNonNumericAdjustments(db);
   retireGenericDuplicates(db);
   dropTelusSource(db);
+  tidyCatalogueNames(db);
 }
 
 /**
@@ -343,6 +345,136 @@ function retireGenericDuplicates(db: Database): void {
     run();
   } catch (e) {
     console.warn(`[patch] retireGenericDuplicates skipped: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+/**
+ * One naming style across the catalogue.
+ *
+ * Names came from four sources (starter catalogue, a spec-catalogue import,
+ * GoRecell, staff) and it showed side by side in the picker: "Galaxy S24+"
+ * next to "Galaxy S25 Plus", "Pixel 9A" next to "Pixel 10a", "Google Pixel
+ * Watch 3" next to "Pixel Watch 2", "iPad 9th Gen" next to "iPad (10th gen)".
+ * Each name is changed only while it is still the old text, so a name staff
+ * have edited since is left alone. Ids do not change: offers keep pointing at
+ * the same rows.
+ */
+const CATALOGUE_RENAMES: Array<[string, string, string]> = [
+  ["apple-iphone-12-mini", "iPhone 12 Mini", "iPhone 12 mini"],
+  ["iphone-13-mini", "iPhone 13 Mini", "iPhone 13 mini"],
+  ["apple-iphone-se-2nd-gen", "iPhone SE 2nd Gen", "iPhone SE (2nd gen)"],
+  ["watch-se-2", "Apple Watch SE (2nd gen)", "Watch SE (2nd gen)"],
+  ["apple-ipad-3-wi-fi-1gb-1gb", "Apple iPad 3 Wi-Fi", "iPad (3rd gen) Wi-Fi"],
+  ["apple-ipad-9-7", "Apple iPad 9.7", "iPad 9.7\""],
+  ["apple-ipad-air", "Apple iPad Air", "iPad Air (1st gen)"],
+  ["apple-ipad-air-2", "Apple iPad Air 2", "iPad Air 2"],
+  ["apple-ipad-mini-2", "Apple iPad mini 2", "iPad mini 2"],
+  ["apple-ipad-mini-3", "Apple iPad mini 3", "iPad mini 3"],
+  ["apple-ipad-mini-wi-fi", "Apple iPad mini Wi-Fi", "iPad mini (1st gen) Wi-Fi"],
+  ["apple-ipad-mini-wi-fi-plus-cellular", "Apple iPad mini Wi-Fi + Cellular", "iPad mini (1st gen) Wi-Fi + Cellular"],
+  ["ipad-11th-gen", "iPad 11th Gen", "iPad (11th gen)"],
+  ["ipad-6th-gen", "iPad 6th Gen", "iPad (6th gen)"],
+  ["ipad-7th-gen", "iPad 7th Gen", "iPad (7th gen)"],
+  ["ipad-8th-gen", "iPad 8th Gen", "iPad (8th gen)"],
+  ["ipad-9th-gen", "iPad 9th Gen", "iPad (9th gen)"],
+  ["ipad-air-3rd-gen", "iPad Air 3rd Gen", "iPad Air (3rd gen)"],
+  ["ipad-air-4th-gen", "iPad Air 4th Gen", "iPad Air (4th gen)"],
+  ["ipad-air-5th-gen", "iPad Air 5th Gen", "iPad Air (5th gen)"],
+  ["ipad-mini-a17-pro", "iPad Mini (A17 Pro)", "iPad mini (A17 Pro)"],
+  ["ipad-mini-4th-gen", "iPad Mini 4th Gen", "iPad mini 4"],
+  ["ipad-mini-5th-gen", "iPad Mini 5th Gen", "iPad mini (5th gen)"],
+  ["ipad-mini-6th-gen", "iPad Mini 6th Gen", "iPad mini (6th gen)"],
+  ["ipad-pro-10-5-2nd-gen-2017", "iPad Pro 10.5\" 2nd Gen (2017)", "iPad Pro 10.5\" (2017)"],
+  ["ipad-pro-11-1st-gen-2018", "iPad Pro 11\" 1st Gen (2018)", "iPad Pro 11\" (1st gen, 2018)"],
+  ["ipad-pro-11-2nd-gen-2020", "iPad Pro 11\" 2nd Gen (2020)", "iPad Pro 11\" (2nd gen, 2020)"],
+  ["ipad-pro-11-3rd-gen", "iPad Pro 11\" 3rd Gen (2021)", "iPad Pro 11\" (3rd gen, 2021)"],
+  ["ipad-pro-11-4th-gen-2022", "iPad Pro 11\" 4th Gen (2022)", "iPad Pro 11\" (4th gen, 2022)"],
+  ["ipad-pro-12-9-2nd-gen-2017", "iPad Pro 12.9\" 2nd Gen (2017)", "iPad Pro 12.9\" (2nd gen, 2017)"],
+  ["ipad-pro-12-9-3rd-gen-2018", "iPad Pro 12.9\" 3rd Gen (2018)", "iPad Pro 12.9\" (3rd gen, 2018)"],
+  ["ipad-pro-12-9-4th-gen-2020", "iPad Pro 12.9\" 4th Gen (2020)", "iPad Pro 12.9\" (4th gen, 2020)"],
+  ["ipad-pro-12-9-5th-gen-2021", "iPad Pro 12.9\" 5th Gen (2021)", "iPad Pro 12.9\" (5th gen, 2021)"],
+  ["ipad-pro-12-9-6th-gen-2022", "iPad Pro 12.9\" 6th Gen (2022)", "iPad Pro 12.9\" (6th gen, 2022)"],
+  ["google-pixel", "Google Pixel", "Pixel"],
+  ["google-pixel-2-4gb-64gb-4g", "Google Pixel 2", "Pixel 2"],
+  ["google-pixel-2-xl-4gb-64gb-4g", "Google Pixel 2 XL", "Pixel 2 XL"],
+  ["google-pixel-3-4gb-64gb-4g", "Google Pixel 3", "Pixel 3"],
+  ["google-pixel-3-xl-4gb-64gb-4g", "Google Pixel 3 XL", "Pixel 3 XL"],
+  ["google-pixel-3a-4gb-64gb-4g", "Google Pixel 3a", "Pixel 3a"],
+  ["google-pixel-3a-xl-4gb-64gb-4g", "Google Pixel 3a XL", "Pixel 3a XL"],
+  ["google-pixel-4-6gb-64gb-4g", "Google Pixel 4", "Pixel 4"],
+  ["google-pixel-4-xl-6gb-128gb-4g", "Google Pixel 4 XL", "Pixel 4 XL"],
+  ["google-pixel-4a-6gb-128gb-4g", "Google Pixel 4a", "Pixel 4a"],
+  ["google-pixel-4a-5g-6gb-128gb-5g", "Google Pixel 4a 5G", "Pixel 4a 5G"],
+  ["google-pixel-6a", "Pixel 6A", "Pixel 6a"],
+  ["pixel-7a", "Pixel 7A", "Pixel 7a"],
+  ["pixel-8a", "Pixel 8A", "Pixel 8a"],
+  ["pixel-9a", "Pixel 9A", "Pixel 9a"],
+  ["google-pixel-watch-3", "Google Pixel Watch 3", "Pixel Watch 3"],
+  ["google-pixel-watch-4", "Google Pixel Watch 4", "Pixel Watch 4"],
+  ["google-pixel-watch-5", "Google Pixel Watch 5", "Pixel Watch 5"],
+  ["google-pixel-c-3gb-3gb", "Google Pixel C", "Pixel C"],
+  ["mac-mini-2020", "Mac Mini (2020)", "Mac mini (2020)"],
+  ["mac-mini-2023", "Mac Mini (2023)", "Mac mini (2023)"],
+  ["mac-mini-2024", "Mac Mini (2024)", "Mac mini (2024)"],
+  ["edge-plus-2020", "Edge Plus (2020)", "Edge+ (2020)"],
+  ["edge-plus-2022", "Edge Plus (2022)", "Edge+ (2022)"],
+  ["samsung-galaxy-note-10-plus", "Galaxy Note 10 Plus", "Galaxy Note 10+"],
+  ["galaxy-s22-plus", "Galaxy S22 Plus", "Galaxy S22+"],
+  ["galaxy-s23-plus", "Galaxy S23 Plus", "Galaxy S23+"],
+  ["galaxy-s25-plus", "Galaxy S25 Plus", "Galaxy S25+"],
+  ["galaxy-s26-plus", "Galaxy S26 Plus", "Galaxy S26+"],
+  ["galaxy-tab-s10-plus", "Galaxy Tab S10 Plus", "Galaxy Tab S10+"],
+  ["galaxy-tab-s7-plus", "Galaxy Tab S7 Plus", "Galaxy Tab S7+"],
+  ["galaxy-tab-s8-plus", "Galaxy Tab S8 Plus", "Galaxy Tab S8+"],
+  ["galaxy-tab-s9-plus", "Galaxy Tab S9 Plus", "Galaxy Tab S9+"],
+  ["samsung-galaxy-tab-s-10-5", "Samsung Galaxy Tab S 10.5", "Galaxy Tab S 10.5"],
+  ["samsung-galaxy-tab-s-10-5-lte", "Samsung Galaxy Tab S 10.5 LTE", "Galaxy Tab S 10.5 LTE"],
+  ["samsung-galaxy-tab-s-8-4", "Samsung Galaxy Tab S 8.4", "Galaxy Tab S 8.4"],
+  ["samsung-galaxy-tab-s-8-4-lte", "Samsung Galaxy Tab S 8.4 LTE", "Galaxy Tab S 8.4 LTE"],
+  ["samsung-galaxy-tab-s2-8-0", "Samsung Galaxy Tab S2 8.0", "Galaxy Tab S2 8.0"],
+  ["samsung-galaxy-tab-s2-9-7", "Samsung Galaxy Tab S2 9.7", "Galaxy Tab S2 9.7"],
+  ["samsung-galaxy-tab-s3-9-7", "Samsung Galaxy Tab S3 9.7", "Galaxy Tab S3 9.7"],
+  ["samsung-p1000-galaxy-tab", "Samsung P1000 Galaxy Tab", "Galaxy Tab (P1000)"],
+  ["galaxy-tab-a-8-4-t307-2020", "Galaxy Tab A 8.4\" (T307) (2020)", "Galaxy Tab A 8.4\" (2020)"],
+  ["ray-ban-meta-skyler-gen-1", "Ray-Ban Meta Skyler (Gen 1)", "Ray-Ban Meta Skyler (1st gen)"],
+  ["legion-go-gen-2", "Legion Go Gen 2", "Legion Go (Gen 2)"],
+];
+
+/**
+ * Rows that duplicate another enabled model and only carry prices that are
+ * never quoted (a guess made when a shopper typed the name). Retired so the
+ * shopper picks the priced row: [duplicate, the row it duplicates].
+ */
+const DUPLICATE_ROWS: Array<[string, string]> = [
+  ["a2179", "macbook-air-13-2020"],          // A2179 is Apple's model number for the 2020 13" MacBook Air
+  ["macbook-pro-2019", "macbook-pro-13-2019"], // also 15" and 16" 2019 rows; all priced
+  ["apple-ipad-mini-4", "ipad-mini-4th-gen"],  // same tablet, same prices, listed twice
+];
+
+function tidyCatalogueNames(db: Database): void {
+  const FLAG = "patch:tidy_catalogue_v1";
+  try {
+    if (db.prepare("SELECT 1 FROM settings WHERE key = ?").get(FLAG)) return;
+    const run = db.transaction(() => {
+      const rename = db.prepare("UPDATE devices SET name = ? WHERE id = ? AND name = ?");
+      let renamed = 0;
+      for (const [id, from, to] of CATALOGUE_RENAMES) renamed += rename.run(to, id, from).changes;
+      const enabled = db.prepare("SELECT 1 FROM devices WHERE id = ? AND enabled = 1");
+      const quotable = db.prepare(`SELECT 1 FROM prices WHERE device_id = ? AND base_price > 0 AND ${trustedPriceSql()} LIMIT 1`);
+      let retired = 0;
+      for (const [dup, keep] of DUPLICATE_ROWS) {
+        if (!enabled.get(dup) || !enabled.get(keep)) continue;
+        if (!quotable.get(keep)) continue;
+        db.prepare("UPDATE devices SET enabled = 0 WHERE id = ?").run(dup);
+        retired++;
+        console.log(`[patch] catalogue: retired ${dup} (duplicates ${keep})`);
+      }
+      if (renamed) console.log(`[patch] catalogue: tidied ${renamed} device name(s)`);
+      db.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', datetime('now'))").run(FLAG);
+    });
+    run();
+  } catch (e) {
+    console.warn(`[patch] tidyCatalogueNames skipped: ${e instanceof Error ? e.message : e}`);
   }
 }
 

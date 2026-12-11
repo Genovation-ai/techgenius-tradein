@@ -178,6 +178,27 @@ export function apiKeyAuth(req: Request, res: Response, next: NextFunction) {
   return res.status(401).json({ error: "Invalid or revoked credentials." });
 }
 
+/**
+ * For public routes that show staff more than shoppers: true when the request
+ * carries valid credentials (and sets req.tgAuth), false otherwise. Never
+ * answers the request itself — a missing or bad key just means "shopper".
+ */
+export function isAuthenticatedRequest(req: Request): boolean {
+  if (req.tgAuth) return true;
+  if (!extractToken(req)) return false;
+  let ok = false;
+  const silent = {
+    status: () => silent,
+    json: () => silent,
+    set: () => silent,
+    getHeader: () => "set",
+  } as unknown as Response;
+  apiKeyAuth(req, silent, () => {
+    ok = true;
+  });
+  return ok;
+}
+
 export function requireCapability(...caps: Capability[]) {
   return (req: Request, res: Response, next: NextFunction) => {
     const role = req.tgAuth?.role;

@@ -2,7 +2,7 @@ import { trustedPriceSql } from "../services/priceTrust.js";
 import { Router } from "express";
 import { getDb } from "../db/migrate.js";
 import { nanoid } from "nanoid";
-import { apiKeyAuth, requireCapability } from "../middleware/auth.js";
+import { apiKeyAuth, isAuthenticatedRequest, requireCapability } from "../middleware/auth.js";
 import { requireHomeOrg } from "../middleware/orgScope.js";
 import { getFrontendPricingConfig } from "../services/competitorPricing.js";
 import {
@@ -63,7 +63,11 @@ catalogRouter.get("/devices", (req, res) => {
   // only touch enabled rows, so disabling would freeze a device out of pricing
   // forever. This way the moment a sync gives it a price it reappears on its
   // own. Admin passes include_unquotable=1 to see and fix them.
-  const showUnquotable = include_unquotable === "true" || include_unquotable === "1";
+  // Staff-only views. Anyone can add query parameters, so they are honoured
+  // only for a signed-in caller: shoppers never see unpriced devices, price
+  // rows that must not be quoted, or which source a price came from.
+  const staff = isAuthenticatedRequest(req);
+  const showUnquotable = staff && (include_unquotable === "true" || include_unquotable === "1");
   let sql = "SELECT * FROM devices WHERE enabled = 1";
   if (!showUnquotable) {
     sql += ` AND (EXISTS (SELECT 1 FROM prices p WHERE p.device_id = devices.id AND p.base_price > 0 AND ${trustedPriceSql("p")})
@@ -184,10 +188,15 @@ catalogRouter.get("/devices", (req, res) => {
     }
 
     // Full per-storage × grade matrix for admin / quote UIs (offer-facing amounts)
+    // Shoppers get only quotable rows. The untrusted ones (launch prices from a
+    // spec catalogue, guesses for a model added by name, starter placeholders)
+    // used to ride along here: the public payload offered $262 for a Galaxy S4
+    // and $764 for a 2020 MacBook Air, and named the competitor each price was
+    // copied from.
     const priceRows = db
       .prepare(
         `SELECT device_id, storage, condition_grade, base_price, source, updated_at
-         FROM prices WHERE device_id IN (${placeholders})
+         FROM prices WHERE device_id IN (${placeholders})${staff ? "" : ` AND ${trustedPriceSql()}`}
          ORDER BY storage, condition_grade`,
       )
       .all(...deviceIds) as Array<{
@@ -211,7 +220,9 @@ catalogRouter.get("/devices", (req, res) => {
       if (!m[p.storage]) m[p.storage] = {};
       m[p.storage][p.condition_grade] = offerPrice;
       if (!listByDevice.has(p.device_id)) listByDevice.set(p.device_id, []);
-      listByDevice.get(p.device_id)!.push({ ...p, base_price: offerPrice });
+      listByDevice.get(p.device_id)!.push(
+        staff ? { ...p, base_price: offerPrice } : { ...p, base_price: offerPrice, source: "" },
+      );
     }
     for (const row of rows) {
       row.price_matrix = matrixByDevice.get(row.id) || {};

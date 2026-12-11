@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { HowThisWorks } from "../HowThisWorks";
 import { useSearchParams } from "react-router-dom";
-import { adminFetch, apiUrl, type CatalogDevice } from "../api";
+import { adminFetch, apiUrl, getAdminApiKey, type CatalogDevice } from "../api";
 import { DeviceThumb } from "../DeviceThumb";
 
 const PAGE_SIZE = 48;
@@ -48,7 +48,9 @@ export function CatalogPage() {
     if (q.trim()) params.set("q", q.trim());
     // apiUrl, not a bare relative path: the dev server proxies /api, but a
     // deployed admin sits on a different origin from the API and would 404.
-    fetch(apiUrl(`/api/catalog/devices?${params}`))
+    // Signed in: the server only gives the staff view (unpriced devices, price
+    // sources) to a request that carries the admin key.
+    fetch(apiUrl(`/api/catalog/devices?${params}`), { headers: { "x-api-key": getAdminApiKey() } })
       .then((r) => r.json())
       .then((rows: CatalogDevice[]) => {
         const list = Array.isArray(rows) ? rows : [];
