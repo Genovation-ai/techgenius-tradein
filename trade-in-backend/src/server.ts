@@ -41,7 +41,7 @@ import { startBackupSchedule } from "./services/backup.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
 import { ensureCompetitorSourcesSeeded } from "./services/competitorPricing.js";
 import { startWeeklyScrapeScheduler } from "./jobs/weeklyScrape.js";
-import { retireNonexistentSizes, seedManualPrices } from "./services/seedManualPrices.js";
+import { alignSeededDisplayPrices, retireNonexistentSizes, seedManualPrices } from "./services/seedManualPrices.js";
 
 migrate();
 seedCatalog();
@@ -62,6 +62,8 @@ seedCatalog();
     // Sizes GoRecell never lists get a low, hand-picked price instead of a dead end.
     const seeded = seedManualPrices(boot);
     if (seeded) console.log(`[boot] manual competitor prices written: ${seeded}`);
+    const aligned = alignSeededDisplayPrices(boot);
+    if (aligned) console.log(`[boot] catalogue prices matched to their quotes: ${aligned}`);
     const retired = retireNonexistentSizes(boot);
     if (retired) console.log(`[boot] sizes the model never came in removed: ${retired}`);
   } finally { boot.close(); }

@@ -13,7 +13,7 @@ const tmp = mkdtempSync(join(tmpdir(), "tg-manual-seed-"));
 process.env.TG_DB_PATH = join(tmp, "tradein.db");
 
 const { migrate, getDb } = await import("../db/migrate.js");
-const { seedManualPrices, retireNonexistentSizes } = await import("../services/seedManualPrices.js");
+const { seedManualPrices, retireNonexistentSizes, alignSeededDisplayPrices } = await import("../services/seedManualPrices.js");
 const { computeServerQuote } = await import("../services/quoteEngine.js");
 
 beforeAll(() => {
@@ -141,6 +141,27 @@ describe("researched prices for devices that had none", () => {
         [p.flawless, p.good, p.average, p.fair, p.defective].slice().sort((a, b) => b - a),
       );
       expect(p.defective).toBeGreaterThan(0);
+    }
+  });
+
+  it("shows shoppers the price a seeded size quotes, and leaves staff prices alone", () => {
+    const db = getDb();
+    try {
+      db.prepare(
+        `INSERT OR REPLACE INTO prices (device_id, storage, condition_grade, base_price, source, updated_at)
+         VALUES ('galaxy-s20-ultra', '256GB', 'flawless', 576, 'data-driven-baseline', datetime('now')),
+                ('galaxy-s20-ultra', '256GB', 'good', 999, 'manual', datetime('now'))`,
+      ).run();
+      expect(alignSeededDisplayPrices(db)).toBeGreaterThan(0);
+      const get = (g: string) =>
+        db.prepare("SELECT base_price, source FROM prices WHERE device_id = 'galaxy-s20-ultra' AND storage = '256GB' AND condition_grade = ?").get(g) as
+          | { base_price: number; source: string }
+          | undefined;
+      expect(get("flawless")).toEqual({ base_price: 222, source: "gorecell" });
+      expect(get("good")).toEqual({ base_price: 999, source: "manual" });
+      expect(alignSeededDisplayPrices(db)).toBe(0);
+    } finally {
+      db.close();
     }
   });
 });
