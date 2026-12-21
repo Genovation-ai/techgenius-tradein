@@ -211,6 +211,34 @@ export function compactIfWorthIt(): { before: number; after: number } | null {
   }
 }
 
+/**
+ * Gzip snapshots taken before compression existed, one at a time, so the
+ * space they hold comes back without waiting a week for them to age out.
+ */
+export async function compressOldSnapshots(): Promise<number> {
+  const dir = backupDir();
+  let done = 0;
+  for (const f of fs.readdirSync(dir).filter((n) => n.endsWith(".db"))) {
+    const src = path.join(dir, f);
+    const space = volumeSpace();
+    if (space && space.freeBytes < fs.statSync(src).size / 2 + 32 * 1048576) break;
+    try {
+      const t = fs.statSync(src).mtime;
+      await pipeline(fs.createReadStream(src), zlib.createGzip({ level: 9 }), fs.createWriteStream(`${src}.gz`));
+      fs.utimesSync(`${src}.gz`, t, t); // keep its age, so pruning order holds
+      fs.unlinkSync(src);
+      done++;
+    } catch {
+      try {
+        fs.unlinkSync(`${src}.gz`);
+      } catch {
+        /* never written */
+      }
+    }
+  }
+  return done;
+}
+
 /** Newest first. */
 export function listSnapshots(): Snapshot[] {
   const dir = backupDir();
@@ -259,6 +287,8 @@ export function startBackupSchedule(): void {
   const DAY = 24 * 60 * 60 * 1000;
   const run = async () => {
     try {
+      const old = await compressOldSnapshots();
+      if (old) console.log(`[backup] compressed ${old} older snapshot(s)`);
       const snap = await takeSnapshot();
       const pruned = pruneSnapshots();
       try {

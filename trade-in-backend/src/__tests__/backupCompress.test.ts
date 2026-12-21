@@ -49,3 +49,17 @@ describe("compressed backups", () => {
     expect(compactIfWorthIt()).toBeNull();
   });
 });
+
+describe("snapshots from before compression", () => {
+  it("are gzipped in place and keep their age", async () => {
+    const { compressOldSnapshots } = await import("../services/backup.js");
+    const dir = path.join(tmp, "backups");
+    const f = path.join(dir, "tradein-2026-12-01T00-00-00-000Z.db");
+    fs.copyFileSync(process.env.TG_DB_PATH!, f);
+    const t = new Date(2026, 11, 1);
+    fs.utimesSync(f, t, t);
+    expect(await compressOldSnapshots()).toBe(1);
+    expect(fs.existsSync(f)).toBe(false);
+    expect(fs.statSync(`${f}.gz`).mtime.getTime()).toBe(t.getTime());
+  });
+});
