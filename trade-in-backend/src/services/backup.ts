@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import zlib from "node:zlib";
 import Database from "better-sqlite3";
 import { getDb } from "../db/migrate.js";
 
@@ -159,7 +161,54 @@ export async function takeSnapshot(): Promise<Snapshot> {
     }
   }
 
+  if (snap.verified) {
+    // Verified, so compress it: a SQLite file is mostly repeated text and
+    // shrinks several times over, which is what lets a week of copies fit on a
+    // small volume. Restore with: gunzip -k tradein-<stamp>.db.gz
+    try {
+      await pipeline(fs.createReadStream(file), zlib.createGzip({ level: 9 }), fs.createWriteStream(`${file}.gz`));
+      fs.unlinkSync(file);
+      snap.file = `${path.basename(file)}.gz`;
+      snap.bytes = fs.statSync(`${file}.gz`).size;
+    } catch (e) {
+      // Keep the plain copy rather than none; drop a partial .gz.
+      try {
+        fs.unlinkSync(`${file}.gz`);
+      } catch {
+        /* never written */
+      }
+      console.warn("[backup] could not compress, kept uncompressed:", e instanceof Error ? e.message : e);
+    }
+  }
+
   return snap;
+}
+
+/**
+ * Compact the live database when much of it is empty pages.
+ *
+ * SQLite does not hand freed pages back to the disk; after price refreshes
+ * rewrite thousands of rows the file keeps its high-water size (locally 12.8MB
+ * holding 5MB of data). VACUUM rewrites it tight, but needs about the file's
+ * size again in free space while it runs, so it only runs when that is there.
+ */
+export function compactIfWorthIt(): { before: number; after: number } | null {
+  const db = getDb();
+  try {
+    const pageSize = db.pragma("page_size", { simple: true }) as number;
+    const pages = db.pragma("page_count", { simple: true }) as number;
+    const free = db.pragma("freelist_count", { simple: true }) as number;
+    const before = pages * pageSize;
+    if (pages === 0 || free / pages < 0.2) return null;
+    const space = volumeSpace();
+    if (space && space.freeBytes < before * 2 + HEADROOM_BYTES / 3) return null;
+    db.exec("VACUUM");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const after = (db.pragma("page_count", { simple: true }) as number) * pageSize;
+    return { before, after };
+  } finally {
+    db.close();
+  }
 }
 
 /** Newest first. */
@@ -168,7 +217,7 @@ export function listSnapshots(): Snapshot[] {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir)
-    .filter((f) => f.endsWith(".db"))
+    .filter((f) => f.endsWith(".db") || f.endsWith(".db.gz"))
     .map((f) => {
       const st = fs.statSync(path.join(dir, f));
       return {
@@ -212,6 +261,12 @@ export function startBackupSchedule(): void {
     try {
       const snap = await takeSnapshot();
       const pruned = pruneSnapshots();
+      try {
+        const c = compactIfWorthIt();
+        if (c) console.log(`[backup] database compacted ${(c.before / 1048576).toFixed(1)}MB -> ${(c.after / 1048576).toFixed(1)}MB`);
+      } catch (e) {
+        console.warn("[backup] compaction skipped:", e instanceof Error ? e.message : e);
+      }
       // Hand the WAL's space back to the volume once nothing is mid-write.
       const db = getDb();
       try {
