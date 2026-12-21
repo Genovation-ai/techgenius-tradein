@@ -53,14 +53,71 @@ function backupDir(): string {
  * without — so a snapshot that is present but unreadable is deleted rather
  * than left to be discovered during an incident.
  */
+/** Free and total bytes on the volume that holds the database. */
+export function volumeSpace(): { freeBytes: number; totalBytes: number } | null {
+  try {
+    const st = fs.statfsSync(backupDir());
+    return { freeBytes: st.bavail * st.bsize, totalBytes: st.blocks * st.bsize };
+  } catch {
+    return null;
+  }
+}
+
+function liveDbBytes(): number {
+  const dbPath = process.env.TG_DB_PATH || path.resolve(process.cwd(), "data/tradein.db");
+  let total = 0;
+  for (const f of [dbPath, `${dbPath}-wal`]) {
+    try {
+      total += fs.statSync(f).size;
+    } catch {
+      /* absent */
+    }
+  }
+  return total;
+}
+
+/**
+ * Room a snapshot needs: its own size plus headroom for the live database to
+ * keep writing (the weekly refresh rewrites ~18k price rows through the WAL).
+ * From 2026-12-06 the backups filled the volume and every weekly refresh died
+ * with "database or disk is full", so prices stopped updating for weeks.
+ */
+const HEADROOM_BYTES = 150 * 1024 * 1024;
+
 export async function takeSnapshot(): Promise<Snapshot> {
   const dir = backupDir();
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const file = path.join(dir, `tradein-${stamp}.db`);
 
+  // Make room from the oldest snapshots first; never fill the volume for one.
+  const need = liveDbBytes() * 1.2 + HEADROOM_BYTES;
+  for (let keep = DEFAULT_KEEP - 1; keep >= 1; keep--) {
+    const space = volumeSpace();
+    if (!space || space.freeBytes >= need) break;
+    pruneSnapshots(keep);
+  }
+  const space = volumeSpace();
+  if (space && space.freeBytes < need) {
+    return {
+      file: path.basename(file),
+      bytes: 0,
+      created_at: new Date().toISOString(),
+      verified: false,
+      error: `skipped: ${Math.round(space.freeBytes / 1048576)}MB free, need ${Math.round(need / 1048576)}MB`,
+    };
+  }
+
   const live = getDb();
   try {
     await live.backup(file);
+  } catch (e) {
+    // A half-written copy is the thing that fills the disk; never leave one.
+    try {
+      fs.unlinkSync(file);
+    } catch {
+      /* nothing written */
+    }
+    throw e;
   } finally {
     live.close();
   }
@@ -125,13 +182,15 @@ export function listSnapshots(): Snapshot[] {
 }
 
 /**
- * Keep a fortnight.
+ * Keep a week (fewer when the volume is tight, see takeSnapshot).
  *
  * Long enough that a problem noticed on a Monday can be answered from before
- * the weekend, short enough that the volume does not fill — and a full volume
+ * the weekend, short enough that the volume does not fill. Fourteen did fill it — and a full volume
  * stops the service, which is the failure a backup is supposed to prevent.
  */
-export function pruneSnapshots(keep = 14): number {
+const DEFAULT_KEEP = 7;
+
+export function pruneSnapshots(keep = DEFAULT_KEEP): number {
   const dir = backupDir();
   const all = listSnapshots();
   let removed = 0;
@@ -153,13 +212,20 @@ export function startBackupSchedule(): void {
     try {
       const snap = await takeSnapshot();
       const pruned = pruneSnapshots();
+      // Hand the WAL's space back to the volume once nothing is mid-write.
+      const db = getDb();
+      try {
+        db.pragma("wal_checkpoint(TRUNCATE)");
+      } finally {
+        db.close();
+      }
       if (snap.verified) {
         console.log(
           `[backup] ${snap.file} ${(snap.bytes / 1024 / 1024).toFixed(1)}MB verified` +
             (pruned ? `, ${pruned} old removed` : ""),
         );
       } else {
-        console.error(`[backup] FAILED verification and was discarded: ${snap.error}`);
+        console.error(`[backup] not kept: ${snap.error}`);
       }
     } catch (e) {
       console.error("[backup] could not run:", e instanceof Error ? e.message : e);

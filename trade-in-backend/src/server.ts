@@ -37,7 +37,7 @@ import { consentRouter, gadgetSwapOAuthProvider, SUPPORTED_SCOPES } from "./oaut
 import { credentialKey, rateLimit } from "./middleware/rateLimit.js";
 import { geoRouter } from "./routes/geo.js";
 import { startSubscriptionLifecycle } from "./services/subscriptionLifecycle.js";
-import { startBackupSchedule } from "./services/backup.js";
+import { startBackupSchedule, volumeSpace } from "./services/backup.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
 import { ensureCompetitorSourcesSeeded } from "./services/competitorPricing.js";
 import { startWeeklyScrapeScheduler } from "./jobs/weeklyScrape.js";
@@ -355,6 +355,17 @@ app.get("/api/health", (_req, res) => {
     database = err instanceof Error ? `unreachable: ${err.message}` : "unreachable";
   }
 
+  // Free space on the database volume. A full volume does not stop reads, so
+  // the site looked fine for weeks while every price refresh failed on it.
+  const space = volumeSpace();
+  const disk = space
+    ? {
+        free_mb: Math.round(space.freeBytes / 1048576),
+        used_pct: Math.round((1 - space.freeBytes / space.totalBytes) * 100),
+        low: space.freeBytes < 200 * 1048576,
+      }
+    : null;
+
   const healthy = database === "ok";
   // Shape is additive: `status` stays "ok" when healthy, so existing callers
   // and the smoke suite keep working unchanged.
@@ -364,7 +375,7 @@ app.get("/api/health", (_req, res) => {
     engine: "Tech Genius Trade-In Backend",
     pricingEngine: true,
     saas: true,
-    checks: { database, quotableDevices: devices },
+    checks: { database, quotableDevices: devices, disk },
   });
 });
 
