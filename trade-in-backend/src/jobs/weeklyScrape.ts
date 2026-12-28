@@ -60,6 +60,9 @@ export interface WeeklyRunRecord {
     competitorRows?: number;
     competitorErrors?: string[];
     catalogDevicesFailed?: number;
+    priceChanges?: number;
+    pricesHeld?: number;
+    marketModel?: { rows: number; anchoredMedianError?: number; newDeviceMedianError?: number };
     warnings?: string[];
   };
 }
@@ -212,6 +215,33 @@ export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
       console.warn("[weekly-scrape] repair part refresh failed:", e);
       warnings.push(`ifixit failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // Retrain the market model on this week's prices. Last week's model stays in use if
+    // training fails, so a bad run can never leave the guard or the fill-in without a model.
+    let marketModel: { rows: number; anchoredMedianError?: number; newDeviceMedianError?: number } | undefined;
+    try {
+      const { trainMarketModel } = await import("../services/marketModel/index.js");
+      const m = await trainMarketModel();
+      if (m) {
+        marketModel = {
+          rows: m.rows,
+          anchoredMedianError: m.metrics.anchored.all?.median,
+          newDeviceMedianError: m.metrics.newDevice.all?.median,
+        };
+        console.log(
+          `[weekly-scrape] market model trained on ${m.rows} prices (${m.devices} devices); held-out median error ${(
+            (m.metrics.anchored.all?.median ?? 0) * 100
+          ).toFixed(1)}%`,
+        );
+      } else {
+        warnings.push("market model: not enough prices to train");
+      }
+    } catch (e) {
+      console.warn("[weekly-scrape] market model training failed:", e);
+      warnings.push(`market model failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (catalog.pricesHeld) {
+      warnings.push(`market model held ${catalog.pricesHeld} suspicious GoRecell price jump(s) at last week's price`);
+    }
     const comp = competitors as { ok?: boolean; rowsPersisted?: number; errors?: string[] } | undefined;
     const problems: string[] = [];
     if (catalog.devicesAttempted === 0) {
@@ -241,6 +271,9 @@ export async function runWeeklyPriceRefresh(trigger = "manual"): Promise<{
         competitorRows: comp?.rowsPersisted,
         competitorErrors: comp?.errors?.slice(0, 10),
         catalogDevicesFailed: catalog.devicesFailed,
+        priceChanges: catalog.priceChanges,
+        pricesHeld: catalog.pricesHeld,
+        marketModel,
         warnings: warnings.length ? warnings : undefined,
       },
     });

@@ -343,11 +343,19 @@ const adminDir = firstExisting(
 app.get("/api/health", (_req, res) => {
   let database = "ok";
   let devices = -1;
+  // When the market model last trained (it retrains weekly; stale means the weekly job broke).
+  let marketModel: { trained_at: string; rows: number } | null = null;
   try {
     const db = getDb();
     try {
       devices = (db.prepare("SELECT COUNT(*) AS c FROM devices WHERE enabled = 1").get() as { c: number }).c;
       if (devices === 0) database = "empty";
+      try {
+        marketModel =
+          (db.prepare("SELECT trained_at, rows FROM market_models ORDER BY id DESC LIMIT 1").get() as typeof marketModel) ?? null;
+      } catch {
+        marketModel = null; // table appears with the first training
+      }
     } finally {
       db.close();
     }
@@ -375,7 +383,7 @@ app.get("/api/health", (_req, res) => {
     engine: "Tech Genius Trade-In Backend",
     pricingEngine: true,
     saas: true,
-    checks: { database, quotableDevices: devices, disk },
+    checks: { database, quotableDevices: devices, disk, marketModel },
   });
 });
 
@@ -559,6 +567,22 @@ const server = app.listen(PORT, () => {
   startWeeklyScrapeScheduler();
   startSubscriptionLifecycle();
   startBackupSchedule();
+  // First boot with the market model: train it from the prices already held, a few minutes
+  // after start so it never competes with the boot work. Afterwards it retrains weekly.
+  if (process.env.NODE_ENV !== "test") {
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const { loadMarketModel, trainMarketModel } = await import("./services/marketModel/index.js");
+          if (loadMarketModel()) return;
+          const m = await trainMarketModel();
+          if (m) console.log(`[market-model] trained on ${m.rows} prices at boot`);
+        } catch (e) {
+          console.warn("[market-model] boot training failed:", e);
+        }
+      })();
+    }, 3 * 60_000).unref();
+  }
 });
 
 // A rejected promise nobody awaited terminates the process on modern Node. One

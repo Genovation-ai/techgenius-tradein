@@ -3,6 +3,7 @@
  * For every mapped device: scrape product-page query_data, replace guessed
  * storages with real storage tiers, and write exact prices per storage × grade.
  */
+import { guardScrapedPrice, loadMarketModel, recordPriceChanges, type PriceChange } from "./marketModel/index.js";
 import { getDb } from "../db/migrate.js";
 import { parseQueryData } from "../pricing-engine/adapters/gorecellStepFlowAdapter.js";
 import { computeQueryFlowPriceMulti, configKey, enumerateConfigs, specHeading } from "./gorecellConfigs.js";
@@ -175,6 +176,10 @@ export interface CatalogSyncResult {
   /** GoRecell products added to the catalog this run. */
   devicesImported?: string[];
   errors: string[];
+  /** Prices that moved since the last sync (recorded in market_price_changes). */
+  priceChanges?: number;
+  /** Suspicious jumps the market model held at last week's price. */
+  pricesHeld?: number;
   durationMs: number;
   frontend?: ReturnType<typeof getFrontendPricingConfig>;
 }
@@ -347,6 +352,24 @@ export function repointRetiredMaps(): Array<{ from: string; to: string }> {
   return moved;
 }
 
+/** Prices the market model held at the last sync: `${device}|${variant}|${condition}` -> scraped price. */
+function previouslyHeld(): Map<string, number> {
+  const out = new Map<string, number>();
+  const db = getDb();
+  try {
+    const row = db.prepare(`SELECT value FROM settings WHERE key = 'market_model:held_prices'`).get() as
+      | { value: string }
+      | undefined;
+    const parsed = row ? (JSON.parse(row.value) as { held?: PriceChange[] }) : null;
+    for (const h of parsed?.held ?? []) out.set(`${h.deviceId}|${h.variant}|${h.condition}`, h.newPrice);
+  } catch {
+    /* no history yet */
+  } finally {
+    db.close();
+  }
+  return out;
+}
+
 export async function syncGorecellCatalogPrices(
   opts: CatalogSyncOptions = {},
 ): Promise<CatalogSyncResult> {
@@ -361,6 +384,12 @@ export async function syncGorecellCatalogPrices(
   /** device id -> the configuration keys GoRecell offers today (devices read OK this run) */
   const synced = new Map<string, Set<string>>();
   const scrapedAt = new Date().toISOString();
+  // Last week's market model guards this week's prices (it is retrained after the sync).
+  const marketModel = loadMarketModel();
+  const priceChanges: PriceChange[] = [];
+  const heldPrices: Array<PriceChange & { reason: string }> = [];
+  // A jump held last week that GoRecell shows again is real repricing, not a glitch: take it.
+  const heldBefore = previouslyHeld();
 
   const { byId, byUrlSlug } = await loadStepFlowIndex();
   let imported: string[] = [];
@@ -507,11 +536,38 @@ export async function syncGorecellCatalogPrices(
       const basePrice = parseBasePrice(html);
       const make = brandFromDevice(device.brand_id, device.name);
       const devicePrices: Array<{ storage: string; grade: StoreCondition; price: number }> = [];
+      const dbPrev = getDb();
+      const previous = new Map(
+        (
+          dbPrev
+            .prepare(
+              `SELECT variant, condition, trade_in_price AS p FROM scraped_prices
+               WHERE competitor_name = 'gorecell' AND product_id = ? AND trade_in_price > 0`,
+            )
+            .all(deviceId) as Array<{ variant: string; condition: string; p: number }>
+        ).map((r) => [`${r.variant}|${r.condition}`, r.p]),
+      );
+      dbPrev.close();
 
       for (const { variant, config } of keyed) {
         for (const { condition, rule: condRule, label } of conditions) {
-          const price = computeQueryFlowPriceMulti([...config.rules, condRule], basePrice);
-          if (!price || price < 5) continue;
+          const scrapedPrice = computeQueryFlowPriceMulti([...config.rules, condRule], basePrice);
+          if (!scrapedPrice || scrapedPrice < 5) continue;
+          const prev = previous.get(`${variant}|${condition}`) ?? null;
+          const seenBefore = heldBefore.get(`${deviceId}|${variant}|${condition}`);
+          const confirmed = seenBefore !== undefined && Math.abs(seenBefore / scrapedPrice - 1) <= 0.05;
+          const guard = confirmed
+            ? { price: scrapedPrice, held: false }
+            : guardScrapedPrice(
+                { deviceId, variant, grade: condition, newPrice: scrapedPrice, previousPrice: prev },
+                { bundle: marketModel },
+              );
+          const price = guard.price;
+          if (prev && prev !== scrapedPrice) {
+            const change = { deviceId, variant, condition, oldPrice: prev, newPrice: scrapedPrice, held: guard.held };
+            priceChanges.push(change);
+            if (guard.held) heldPrices.push({ ...change, reason: guard.reason || "held" });
+          }
           const storeGrade = COMPETITOR_TO_STORE[condition];
           devicePrices.push({ storage: variant, grade: storeGrade, price });
           scraped.push({
@@ -533,7 +589,8 @@ export async function syncGorecellCatalogPrices(
                 condition: label,
                 conditionPrice: condRule.price,
                 conditionFormat: condRule.price_formate,
-                computed: price,
+                computed: scrapedPrice,
+                ...(guard.held ? { heldByMarketModel: guard.reason } : {}),
               },
             },
             scraped_at: scrapedAt,
@@ -652,6 +709,21 @@ export async function syncGorecellCatalogPrices(
   }
 
   const scrapedRows = scraped.length ? persistScrapedRows(scraped, "gorecell-query-flow") : 0;
+  if (!opts.deviceFilter && !opts.limit) {
+    try {
+      recordPriceChanges(priceChanges, heldPrices, scrapedAt);
+    } catch (e) {
+      errors.push(`info: price history not recorded: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (heldPrices.length) {
+    errors.push(
+      `info: market model held ${heldPrices.length} suspicious price jump(s) at last week's price: ${heldPrices
+        .slice(0, 3)
+        .map((h) => `${h.deviceId} ${h.variant} ${h.condition} ${h.reason}`)
+        .join("; ")}`,
+    );
+  }
 
   // Retire what GoRecell no longer offers for the devices read this run: scraped rows and
   // GoRecell price rows under keys that are not one of today's configurations (the old
@@ -710,6 +782,8 @@ export async function syncGorecellCatalogPrices(
     scrapedRows,
     devicesImported: imported,
     errors: errors.slice(0, 80),
+    priceChanges: priceChanges.length,
+    pricesHeld: heldPrices.length,
     durationMs: Date.now() - started,
     frontend: getFrontendPricingConfig(),
   };

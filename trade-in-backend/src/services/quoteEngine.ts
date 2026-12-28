@@ -3,7 +3,8 @@
  * Widget submit and /api/quote must use the same path so clients cannot invent prices.
  */
 import { getDb } from "../db/migrate.js";
-import { resolveFrontendBasePrice } from "./competitorPricing.js";
+import { getFrontendPricingConfig, resolveFrontendBasePrice } from "./competitorPricing.js";
+import { estimateMarketPrice } from "./marketModel/index.js";
 
 export interface QuoteInput {
   deviceId: string;
@@ -174,6 +175,51 @@ function storageCap(deviceId: string, storage: string, grade: string): number {
   return cap;
 }
 
+/** Safety margin taken off a market-model fill-in, on top of the shop's beat percentage. */
+export const MODEL_FILL_MARGIN = 0.1;
+/** Fill in only where the model's held-out median error for the category is at most this. */
+const MODEL_FILL_MAX_ERROR = 0.15;
+
+/**
+ * A configuration we sell but hold no price for from any source (GoRecell lists 5,800
+ * "good" prices but only ~500 "cracked") used to get no quote at all. The market model
+ * prices it from the device's own price level and how every other device's prices relate,
+ * then: the shop's beat %, a further 10% margin, and never above a better condition or a
+ * larger capacity of the same device that does have a real price. Only devices the model
+ * already knows (anchored) and categories where it tested accurate qualify.
+ */
+function marketModelFill(deviceId: string, storage: string, grade: string) {
+  if (process.env.TG_MARKET_MODEL_FILL === "off") return null;
+  let est;
+  try {
+    est = estimateMarketPrice({ deviceId, variant: storage, grade }, { requireAnchor: true });
+  } catch {
+    return null;
+  }
+  if (!est || est.medianError > MODEL_FILL_MAX_ERROR) return null;
+  const cfg = getFrontendPricingConfig();
+  let price = est.price * (1 - MODEL_FILL_MARGIN);
+  if (cfg.mode === "beat") price *= 1 - cfg.beatPercent / 100;
+  const index = GRADE_LADDER.indexOf(grade);
+  for (let i = index + 1; index >= 0 && i < GRADE_LADDER.length; i += 1) {
+    const better = resolveLadderCappedPrice(deviceId, storage, GRADE_LADDER[i]).basePrice;
+    if (better > 0 && better < price) price = better;
+  }
+  const cap = storageCap(deviceId, storage, grade);
+  if (Number.isFinite(cap) && cap < price) price = cap;
+  price = Math.round(price);
+  if (!(price > 0)) return null;
+  return {
+    basePrice: price,
+    source: "market-model",
+    mode: cfg.mode,
+    competitorPrice: null,
+    scaled: false,
+    scraped_at: null,
+    fromManualTable: false,
+  };
+}
+
 export function computeServerQuote(input: QuoteInput): QuoteResult | null {
   if (!isQuotableDevice(String(input.deviceId))) {
     return null;
@@ -215,7 +261,9 @@ export function computeServerQuote(input: QuoteInput): QuoteResult | null {
   }
 
   if (!resolved.basePrice || resolved.basePrice <= 0) {
-    return null;
+    const filled = marketModelFill(String(input.deviceId), String(input.storage), grade);
+    if (!filled) return null;
+    resolved = filled;
   }
 
   let price = resolved.basePrice;

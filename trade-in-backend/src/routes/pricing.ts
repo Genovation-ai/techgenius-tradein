@@ -15,6 +15,7 @@ import { computeServerQuote } from "../services/quoteEngine.js";
 import { persistScrapedRows } from "../pricing-engine/orchestrator.js";
 import { STORE_TO_COMPETITOR, type CompetitorCondition, type StoreCondition } from "../pricing-engine/types.js";
 import { logActivityWith } from "../services/activityLog.js";
+import { estimateMarketPrice, marketModelStatus } from "../services/marketModel/index.js";
 
 export const pricingRouter = Router();
 
@@ -174,6 +175,28 @@ pricingRouter.get("/sources", (_req, res) => {
  * A source is late when it has not synced within twice its own interval: one
  * missed run is a blip, two is a pattern worth a shop owner's attention.
  */
+// Market model: when it last trained, its held-out accuracy, how prices moved, what it held.
+pricingRouter.get("/market-model", (_req, res) => {
+  res.json(marketModelStatus());
+});
+
+// What the market model thinks GoRecell would pay (any device in the catalogue, even unpriced).
+pricingRouter.get("/market-model/estimate", (req, res) => {
+  const deviceId = String(req.query.deviceId || "").trim();
+  const variant = String(req.query.variant || req.query.storage || "").trim();
+  const grade = String(req.query.grade || req.query.condition || "good").trim();
+  if (!deviceId || !variant) {
+    res.status(400).json({ error: "deviceId and variant are required" });
+    return;
+  }
+  const est = estimateMarketPrice({ deviceId, variant, grade });
+  if (!est) {
+    res.status(404).json({ error: "no estimate: unknown device or grade, or the model has not trained yet" });
+    return;
+  }
+  res.json({ deviceId, variant, grade, ...est });
+});
+
 pricingRouter.get("/freshness", (_req, res) => {
   const db = getDb();
   const rows = db
