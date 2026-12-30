@@ -287,6 +287,7 @@ export function applySchemaPatches(db: Database): void {
   disableNonNumericAdjustments(db);
   retireGenericDuplicates(db);
   dropTelusSource(db);
+  retireAutoImportDuplicates(db);
   tidyCatalogueNames(db);
 }
 
@@ -894,5 +895,46 @@ function dropTelusSource(db: Database): void {
     })();
   } catch (e) {
     console.warn(`[patch] dropTelusSource skipped: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+/**
+ * The weekly GoRecell import added models the catalogue already had under another name
+ * ("iPad Mini 5" next to "iPad mini (5th gen)", Dec 22) and a new model with no photo
+ * ("iPad Mini (A20 Pro)", Dec 27). The import now checks model names (catalogPriceSync
+ * modelKey); this retires the duplicate it already made — moving its GoRecell link to the
+ * kept device when that one has none, so the kept prices keep updating — and points the
+ * A20 Pro at its product render. Runs once; staff can turn a row back on.
+ */
+const AUTO_IMPORT_DUPLICATES: Array<[string, string]> = [["ipad-mini-5", "ipad-mini-5th-gen"]];
+const RENDERED_IMAGES: Record<string, string> = { "ipad-mini-a20-pro": "/devices/ipad-mini-a20-pro.png" };
+
+function retireAutoImportDuplicates(db: Database): void {
+  const FLAG = "patch:retire_auto_import_duplicates_v1";
+  try {
+    if (db.prepare("SELECT 1 FROM settings WHERE key = ?").get(FLAG)) return;
+    db.transaction(() => {
+      const mapOf = db.prepare("SELECT value FROM settings WHERE key = ?");
+      for (const [dupe, keep] of AUTO_IMPORT_DUPLICATES) {
+        const kept = db.prepare("SELECT 1 FROM devices WHERE id = ? AND enabled = 1").get(keep);
+        const dup = db.prepare("SELECT 1 FROM devices WHERE id = ? AND enabled = 1").get(dupe);
+        if (!kept || !dup) continue;
+        const dupMap = mapOf.get(`gorecell_product_map:${dupe}`) as { value: string } | undefined;
+        if (dupMap && !mapOf.get(`gorecell_product_map:${keep}`)) {
+          db.prepare(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))",
+          ).run(`gorecell_product_map:${keep}`, dupMap.value);
+        }
+        db.prepare("DELETE FROM settings WHERE key = ?").run(`gorecell_product_map:${dupe}`);
+        db.prepare("UPDATE devices SET enabled = 0 WHERE id = ?").run(dupe);
+        console.log(`[patch] catalogue: retired ${dupe} (duplicate of ${keep})`);
+      }
+      for (const [id, url] of Object.entries(RENDERED_IMAGES)) {
+        db.prepare("UPDATE devices SET image_url = ? WHERE id = ? AND (image_url IS NULL OR image_url = '')").run(url, id);
+      }
+      db.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, '1', datetime('now'))").run(FLAG);
+    })();
+  } catch (e) {
+    console.warn(`[patch] retireAutoImportDuplicates skipped: ${e instanceof Error ? e.message : e}`);
   }
 }

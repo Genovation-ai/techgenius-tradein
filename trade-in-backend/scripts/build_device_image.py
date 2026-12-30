@@ -325,7 +325,30 @@ def adapt_base(base: Path, name: str, brand: str, size=(300, 420)) -> Image.Imag
     return canvas.convert("RGB")
 
 
-def build(name: str, slug: str | None = None, force: bool = False) -> dict:
+_CATEGORY_HINTS = [
+    ("tablet", r"\bipad\b|\btab\b|\btablet\b|\bsurface (?:pro|go)\b"),
+    ("smartwatch", r"\bwatch\b"),
+    ("laptop", r"\bmacbook\b|\blaptop\b|\bnotebook\b|\blatitude\b|\bxps\b|\bthinkpad\b|\bzenbook\b|"
+               r"\bvivobook\b|\bpavilion\b|\benvy\b|\bspectre\b|\binspiron\b|\bchromebook\b|"
+               r"\bhp \d{2}-|\balienware\b|\bsurface laptop\b"),
+    ("computer", r"\bimac\b|\bmac mini\b|\bmac studio\b|\bmac pro\b"),
+    ("gaming-console", r"\bplaystation\b|\bxbox\b|\bswitch\b|\bsteam deck\b"),
+    ("vr", r"\bquest\b|\bvision pro\b"),
+    ("monitor", r"\bmonitor\b|\bdisplay\b"),
+]
+
+
+def guess_category(name: str) -> str:
+    n = name.lower()
+    for cat, pat in _CATEGORY_HINTS:
+        if re.search(pat, n):
+            return cat
+    return "smartphone"
+
+
+def build(name: str, slug: str | None = None, force: bool = False, category: str | None = None) -> dict:
+    """category picks the drawn shape (tablet, laptop, watch...). Without it the shape is
+    guessed from the name — before this every drawn stand-in was a phone, laptops included."""
     DEVICES_DIR.mkdir(parents=True, exist_ok=True)
     slug = slugify(slug or name)
     out = DEVICES_DIR / f"{slug}.png"
@@ -338,7 +361,10 @@ def build(name: str, slug: str | None = None, force: bool = False) -> dict:
         img = adapt_base(base, name, brand)
         method = f"adapted:{base.name}"
     else:
-        img = draw_silhouette(name, brand)
+        style = SILHOUETTE_BY_CATEGORY.get(category or guess_category(name), SILHOUETTE_BY_CATEGORY["smartphone"])
+        img = draw_silhouette(name, brand, shape=style["shape"],
+                              bg=None if brand != "default" else style["bg"],
+                              accent=None if brand != "default" else style["accent"])
         method = "silhouette"
 
     img.save(out, format="PNG", optimize=True)
@@ -357,8 +383,9 @@ def main() -> int:
     ap.add_argument("--name", required=True)
     ap.add_argument("--slug")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--category", help="smartphone, tablet, smartwatch, laptop, computer, gaming-console, vr, monitor")
     args = ap.parse_args()
-    result = build(args.name, args.slug, force=args.force)
+    result = build(args.name, args.slug, force=args.force, category=args.category)
     import json
 
     print(json.dumps(result))

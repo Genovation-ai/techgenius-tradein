@@ -67,28 +67,51 @@ function slugify(s: string): string {
   return s.toLowerCase().replace(/\+/g, " plus ").replace(/&/g, " and ").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
+const LEADING_BRAND = /^(apple|samsung|google|motorola|microsoft|sony|lg|huawei|oneplus|asus|lenovo|nokia|htc|dell|hp)\s+/;
+
+/**
+ * A model's identity as a shopper names it, so "iPad Mini 5" and "iPad mini (5th gen)" are
+ * one product while "Galaxy S24" and "Galaxy S24+" stay two. Used to stop the import
+ * re-adding a model the catalogue already lists under another spelling.
+ */
+export function modelKey(name: string): string {
+  let n = String(name || "").toLowerCase();
+  n = n.replace(/\+/g, " plus ").replace(/&/g, " and ");
+  n = n.replace(/(\d+)\s*(?:st|nd|rd|th)\b\s*(?:gen(?:eration)?\b)?/g, "$1");
+  n = n.replace(/\bgen(?:eration)?\b/g, " ");
+  n = n.replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+  return n.replace(LEADING_BRAND, "").trim();
+}
+
 /**
  * Add the GoRecell products we do not list yet (new models: iPhone 18 Pro, Pixel 11, Fold8 …).
  * A product is new only when no device - enabled OR retired - has its slug or name and none is
- * mapped to its GoRecell id, so models staff retired as duplicates stay retired. Prices come
+ * mapped to its GoRecell id, so models staff retired as duplicates stay retired. A product whose
+ * modelKey matches a device in the same category is the same model spelled differently and is
+ * reported in `duplicates`, not created. Prices come
  * from the sync that follows; nothing is seeded or guessed here.
  */
 export async function importMissingGorecellProducts(
   products: StepProduct[],
   opts: { max?: number } = {},
-): Promise<{ created: string[]; errors: string[] }> {
+): Promise<{ created: string[]; errors: string[]; duplicates: string[] }> {
   const created: string[] = [];
   const errors: string[] = [];
+  const duplicates: string[] = [];
   const db = getDb();
-  const mapped = new Set(
-    (db.prepare(`SELECT value FROM settings WHERE key LIKE 'gorecell_product_map:%'`).all() as Array<{ value: string }>).map(
-      (r) => String(r.value),
-    ),
-  );
+  const mapRows = db
+    .prepare(`SELECT key, value FROM settings WHERE key LIKE 'gorecell_product_map:%'`)
+    .all() as Array<{ key: string; value: string }>;
+  const mapped = new Set(mapRows.map((r) => String(r.value)));
+  const mappedDevices = new Set(mapRows.map((r) => r.key.slice("gorecell_product_map:".length)));
   const ids = new Set((db.prepare(`SELECT id FROM devices`).all() as Array<{ id: string }>).map((r) => r.id));
-  const names = new Set(
-    (db.prepare(`SELECT name FROM devices`).all() as Array<{ name: string }>).map((r) => r.name.trim().toLowerCase()),
-  );
+  const rows = db.prepare(`SELECT id, name, category_id FROM devices`).all() as Array<{
+    id: string;
+    name: string;
+    category_id: string;
+  }>;
+  const names = new Set(rows.map((r) => r.name.trim().toLowerCase()));
+  const models = new Map(rows.map((r) => [`${r.category_id}|${modelKey(r.name)}`, r.id]));
   db.close();
   const max = opts.max ?? 40;
   for (const p of products) {
@@ -99,6 +122,26 @@ export async function importMissingGorecellProducts(
     const cat = CATEGORY_FROM_GORECELL[String(p._categories_names || "").trim().toLowerCase()];
     if (!gid || !slug || !name || !cat) continue;
     if (mapped.has(gid) || ids.has(slug) || names.has(name.toLowerCase())) continue;
+    const same = models.get(`${cat}|${modelKey(name)}`);
+    if (same) {
+      duplicates.push(`${name} = ${same}`);
+      if (!mappedDevices.has(same)) {
+        // the listed model had no GoRecell link: give it this product's, so it gets prices
+        try {
+          const w = getDb();
+          w.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))`).run(
+            `gorecell_product_map:${same}`,
+            gid,
+          );
+          w.close();
+          mappedDevices.add(same);
+          mapped.add(gid);
+        } catch (e) {
+          errors.push(`link ${same}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      continue;
+    }
     const brandName = String(p._barands_names || "").split(",")[0].trim() || name.split(/\s+/)[0];
     try {
       const w = getDb();
@@ -124,12 +167,13 @@ export async function importMissingGorecellProducts(
       created.push(slug);
       ids.add(slug);
       names.add(name.toLowerCase());
+      models.set(`${cat}|${modelKey(name)}`, slug);
       mapped.add(gid);
     } catch (e) {
       errors.push(`import ${slug}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-  return { created, errors };
+  return { created, errors, duplicates };
 }
 
 interface QueryRule {
